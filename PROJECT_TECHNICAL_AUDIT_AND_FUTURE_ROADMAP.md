@@ -15,6 +15,11 @@
 > - **Owner direction added:** [AI-driven discovery and agent configuration](#owner-direction-ai-driven-discovery-and-agent-configuration-2026-11-29), with the design and guardrails.
 > - **Bedrock test and reverse-engineering protection:** the Bedrock test **passed** (tool calling works, the prompt injection was resisted), and a reverse-engineering protection design was added (see the owner-direction section).
 > - **New sections:** a [Service Discovery Re-Audit](#service-discovery-re-audit-2026-11-29) with 3 high-severity agent issues, and an [AI Agent Integration Assessment](#ai-agent-integration-assessment-bedrock-gpt-oss-120b-read-only) for Bedrock gpt-oss-120b.
+> - **Later the same day:** see [Platform, Product and Operations Update](#platform-product-and-operations-update-2026-11-29-later). In short:
+>   - Server 0.69.0-dev and agent 0.9.0 (Linux x86_64/arm64, Windows) are live.
+>   - AI-driven discovery shipped end to end, and H1–H3 and S6 are fixed.
+>   - Lost signing keys were replaced with new CAs and a new release key.
+>   - New: a platform console on its own hostname, a workspace-only Admin page, Google sign-in (pending the owner's OAuth client), emailed invites, a workspace switcher, a public status page and a documentation site with videos.
 
 > **How to read this document.** Every statement is tagged by how it was established:
 > **[Code]** read in source or scripts · **[Run]** executed during this audit · **[Doc]** claimed in the repo's own documents and not independently confirmed · **[Not verified]** cannot be confirmed without access to the live host or cloud accounts.
@@ -51,7 +56,7 @@ With the owner's permission, the production host was inspected **read-only** ove
 | Item | Finding | Status |
 |---|---|---|
 | Web domain | The old console domain **had lapsed** (unpaid) and DNS pointed to the registrar's parking page. The console, the Android app and email links were unreachable for users | **Fixed**: moved to **https://onebyphantom.com** (nginx + `OBS_PUBLIC_URL`). The OneByPhantom site that used that domain is offline; its files are kept and its nginx config is backed up |
-| Uptime monitor | The parking page answered `200` to every URL including `/readyz`, so the external uptime check **reported "up" while the site was unreachable** | **Open (owner)**: re-run `implementation/deploy/aws-uptime/deploy.sh` (URLs already updated in the repo). Lesson: the check should also match response content, not only the status code |
+| Uptime monitor | The parking page answered `200` to every URL including `/readyz`, so the external uptime check **reported "up" while the site was unreachable** | **Fixed 2026-11-29**: the checker now also matches response content and is redeployed; it also feeds the public status page |
 | Agent endpoint | Unaffected; agents connect through a separate hostname | OK |
 | Argus server | 0.61.5-dev, healthy since 17 Nov; RLS tenant pool on; secure cookies on; CSP + HSTS present | **READY** |
 | Backups | Last night's encrypted DB backup uploaded (`db ok`); weekly restore job in crontab | **READY** |
@@ -72,6 +77,107 @@ With the owner's permission, the production host was inspected **read-only** ove
 | Domain | `docker-compose.yml`, uptime targets and the Android default server switched to the new domain | — | Live server: yes. Uptime: owner. Android: rebuild needed |
 
 Full server suite after the changes: `go vet` clean, all 20 packages pass on PostgreSQL 17 **[Run]**. The release **0.62.0-dev was deployed**, using the project's own procedure: S3 DB backup → keep previous binary → recreate → health check → automatic rollback.
+
+---
+
+## Platform, Product and Operations Update (2026-11-29, later)
+
+Everything below was built, tested and **deployed** on the same day, each step after the owner's approval. Each production deploy followed the project's procedure: encrypted S3 database backup → keep the previous binary → recreate → health check → automatic rollback.
+
+### Versions now live
+
+| Component | Version | Notes |
+|---|---|---|
+| Server | **0.69.0-dev** (from 0.62.0-dev) | Migrations 0026–0030 applied |
+| Agent | **0.9.0** for Linux x86_64, Linux arm64 and Windows x86_64 | Signed releases for self-update; install bundles on "Add a server" refreshed |
+| Status page | **status.onebyphantom.com** | Off the Argus host (S3 + CloudFront) |
+| Documentation | **docs.onebyphantom.com** | Public repo, deployed by CI |
+
+### AI-driven discovery: shipped end to end
+
+The [owner direction](#owner-direction-ai-driven-discovery-and-agent-configuration-2026-11-29) is implemented on both sides **[Code, Run]**:
+
+| Step | Status |
+|---|---|
+| Policy v2 (per-agent service configuration, validated on the server **and** again on the agent, delivered only to agents that report schema 2) | **Deployed** (server and agent 0.9.0); the dogfood agent reports schema 2 and applies its configuration |
+| AI server audit (Bedrock gpt-oss-120b, read-only lookups, server-side validation loop, vetted task templates, risky-step flag, per-workspace opt-in, daily token cap) | **Deployed**; enabled on the server, **off for every workspace until an owner turns it on** |
+| Dashboard: "Monitoring setup" panel on each server (current configuration, proposals to approve or reject, setup tasks with steps or a pre-built action) and a live timeline of every lookup and check the AI made | **Deployed** |
+| Discovery re-audit fixes **H1** (connection leak), **H2** (credentialed probes only to trusted, local listeners) and **H3** (crashed services stay visible as stopped) | **Fixed in agent 0.9.0** |
+| **S6** (release hashes computed on the host) | **Fixed**: collectors are built and hashed on the workstation and only those are signed |
+
+### Lost signing material, and the recovery
+
+The certificate authority behind the backup, email and AI credentials, and the agent release-signing key, were **lost with the old workstation**. Nothing was compromised, but neither could be used again.
+
+- **New CAs:** a dedicated CA for the AI credentials, and a separate one for backups and email. Backups and email were moved to the new CA and verified (a real backup upload and a send through the email provider). **The old CA's trust anchor is disabled**, and its old certificates are refused.
+- **New release key:** agent 0.9.0 pins only the new key. **Consequence:** agents on 0.8.x pin the old key and **can't self-update to 0.9.0**; they keep working, and need a reinstall to get updates. The owner decided not to act on this for now.
+- **S12 is still open:** the new keys are single, unencrypted files on one workstation. **An offline backup of the two CA keys and the release key is the most urgent owner action**, since losing them again repeats this whole recovery.
+
+### Accounts, access and privacy
+
+| Change | Why |
+|---|---|
+| **Platform console moved to its own hostname**, restricted to listed platform admins with a confirmed email; everyone else gets 404, and the operator pages return 404 on the product hostname | Operator pages were reachable at a product URL; separate hostname = separate sign-in (host-only cookies) |
+| **Workspace Admin shows only the workspace's own status** (its agents, whether alerts can be delivered) | A customer's Admin page showed platform internals: total database size, store health, notification providers, Argus's own backups (information disclosure) |
+| **Sign in with Google** (OpenID Connect, PKCE, nonce and audience checks). Linking an existing *unconfirmed* account drops its password and sessions; another Google account claiming a linked address is refused; two-factor still applies | Owner request. **Pending owner step:** create the OAuth client in Google Cloud; until then the button is hidden |
+| Google-only accounts can **set a password** from Account, only within 15 minutes of signing in | Otherwise they couldn't use the Android app, two-factor or account deletion |
+| **Invites are emailed** to the invitee (new people get the setup link; existing accounts a note) | Closes the remaining S1 recommendation ("email the link to the invitee instead of returning it to the admin"); the admin still sees the link as a fallback |
+| **Workspace switcher**; sign-in lands in the last workspace used | People in several workspaces always landed in the first one |
+| **Revoke phones from Admin** | A lost phone could only be revoked through the API |
+| The operator-only "Backup failed or stale" rule is no longer created in customer workspaces (removed where untouched) | It could never fire for customers and confused them |
+| Privacy Policy names the AI provider (only if a workspace turns the audit on; packages, services, units and ports, never logs or metrics) and Google sign-in | Disclosure was missing |
+
+### Email
+
+- Incident and account email now comes from **"Argus" &lt;no-reply@onebyphantom.com&gt;**, the product's own domain. Before, it came from an unrelated domain and inboxes showed the sender as "alerts".
+- **Bug fixed:** the email provider's API dropped the display name, because only the bare address was sent as the envelope sender.
+- The sending permission was narrowed to that one address.
+
+### Status page (readiness gate F3: done)
+
+**status.onebyphantom.com** shows the dashboard, ingestion and agent endpoints as checked every minute by the external uptime checker. It has 90 days of daily history and an optional operator notice. It is served from a private bucket behind a CDN, **so it stays up when Argus is down**. Cost is about $0.25/month.
+
+### Uptime checker (gate C1: done)
+
+The checker now also matches response content, not only `200`. That closes the hole where a lapsed domain's parking page read as "up". It is redeployed, and it publishes the status page's data.
+
+### Documentation and videos
+
+- **docs.onebyphantom.com:** 27 pages covering getting started, every dashboard area, the agent (including uninstall), limits and retention, FAQ, and security and privacy. A scan confirmed it contains no internal identifiers.
+- **Seven captioned walkthrough videos**, recorded automatically against a local demo with fictional servers, so no customer or host data appears. They are re-recordable when the UI changes.
+- **Deployment:** CI publishes on every push to `main`. AWS access uses GitHub OIDC with GitHub's immutable subject claim, limited to a `docs` environment that only `main` may deploy to. No keys are stored.
+
+### Smaller fixes found while writing the docs
+
+- The Windows log path on "Add a server" contained a literal control byte.
+- "Still open" re-page emails had a raw "repage" label in the subject.
+- Linux-only wording remained on several pages although Windows is supported.
+- The remove-server text said "within" two minutes where the code enforces "after".
+- **Agent:** the first save of seen services failed on a fresh install (missing work directory). Fixed in code; it ships with the next agent release.
+- **Uninstall:** `install.sh --uninstall` now also removes the helper's nginx status page (checking nginx first, and restoring the file if nginx would break) and the `argus_monitor` database users the helper created (`--keep-db-users` opts out). Verified in a container; shellcheck clean. New downloads have it; older installs keep their old uninstaller, and the docs list the manual steps.
+
+### Tests
+
+The full server suite passes on PostgreSQL 17 after every change, and the agent suite passes **[Run]**. New tests cover:
+- the console host split;
+- the Google flow against a fake identity provider: account creation, linking, squatter protection, wrong audience or nonce, forged state, and sign-up closed;
+- the emailed invite;
+- backup-rule scoping;
+- setting a password with a fresh or stale session;
+- phone revocation;
+- the workspace switcher, including refusal for non-members.
+
+One pre-existing order dependence between two alerting tests surfaced; it doesn't affect normal runs.
+
+### Still open after this update
+
+| Item | Owner |
+|---|---|
+| Offline backup of the CA keys and the release-signing key (S12) | Owner, **urgent** |
+| Google OAuth client, to turn on "Continue with Google" | Owner |
+| Dedicated host (S3) | Owner (deferred) |
+| Next agent release, shipping the seen-services fix (reinstall needed for 0.8.x agents) | Engineering |
+| Pre-launch fixes 5 (RLS mandatory, UI server timeouts) and 7 (vulncheck fail-open, mobile session revocation); retention and partitions | Engineering |
 
 ---
 
@@ -128,14 +234,14 @@ ObservabilityPlatform/
 | Android app: sign-in, 2FA, incidents, ack/snooze, step-up actions | **Complete for sideload**; not Play-Store ready | `mobile/android/app/...` |
 | Agent self-update (signed), version rollout, rollback | **Complete**; no downgrade protection | `agent/internal/update` |
 | Backups, restore test, DR rehearsal | **Complete** | `deploy/aws-backup/*`, `testing/results/backup-restore-*.md` |
-| External uptime check | **Built; deployment still PARTIAL** | `deploy/aws-uptime/*`, readiness gate C1 |
+| External uptime check | **Built; deployment still PARTIAL** → **Complete 2026-11-29** (matches response content; redeployed) | `deploy/aws-uptime/*`, readiness gate C1 |
 | `change` table monthly partitions | **Missing**: only the DEFAULT partition exists; nothing creates monthly ones | `migrations/0001_init.sql:121`, no `PARTITION OF` in Go code |
 | PostgreSQL retention for alerts, incidents, notifications, audit log, changes | **Missing** | no `DELETE` for these tables in `server/` |
 | Retention settings `OBS_RETENTION_*` | **Display only**: shown, not enforced | `cmd/obs-server/main.go` |
 | Log redaction | **Missing** | no redaction/transform processor in `collector/builder-config-*.yaml` |
 | CI/CD | **Missing** | no `.github/`, `.gitlab-ci.yml`, Jenkinsfile |
 | Staging environment | **Missing** | only `obs-dev` exists, and it serves production |
-| Customer status page | **Missing** | readiness gate F3 FAIL |
+| Customer status page | **Missing** → **Done 2026-11-29**: status.onebyphantom.com, off the Argus host | readiness gate F3 |
 | macOS agent | **Not supported** | `agent/internal/probe/probe_other.go:7` |
 
 ### Unused or redundant items
@@ -576,10 +682,10 @@ Anything not in this catalog stays a manual task with steps. The catalog only gr
 ### Delivery and effort (engineering estimates)
 | Step | Where | Effort |
 |---|---|---|
-| 1. Harden facts collection (H1, H2 port-owner attribution, H3, M5) | Agent release | 3–5 days |
-| 2. Policy v2 + agent-side validator + validate/rollback apply | Agent release + server | 1–1.5 weeks |
-| 3. `internal/ai`: Bedrock client (Roles Anywhere), facts → proposal, validator, suggest/auto modes, diff UI | Server | 1.5–2 weeks |
-| 4. Dashboard tasks + "Check again" + pre-built actions | Server + agent (actions) | 1 week |
+| 1. Harden facts collection (H1, H2 port-owner attribution, H3, M5) | Agent release | 3–5 days. **H1–H3 done (agent 0.9.0)** |
+| 2. Policy v2 + agent-side validator + validate/rollback apply | Agent release + server | 1–1.5 weeks. **Done and deployed 2026-11-29** (server, and agent 0.9.0) |
+| 3. `internal/ai`: Bedrock client (Roles Anywhere), facts → proposal, validator, suggest/auto modes, diff UI | Server | 1.5–2 weeks. **Done and deployed 2026-11-29**; opt-in per workspace |
+| 4. Dashboard tasks + "Check again" + pre-built actions | Server + agent (actions) | 1 week. **Done and deployed 2026-11-29** (Monitoring setup panel, AI run timeline) |
 | 5. Level 2 named read-only checks | Agent release + server | 1–2 weeks |
 | 6. Evaluation suite and rollout (suggest mode first on the owner's servers) | Both | ongoing |
 
@@ -874,6 +980,14 @@ flowchart TD
 | Live host state, crontab, firewall | **NOT VERIFIED** | No host access in this audit |
 | Owner incident clean-up (GitHub tokens, secret rotation) | **NOT VERIFIED** | Marked open in `operations/incident-2026-10-14-github-worm.md` |
 
+**Changes since the table above was written (2026-11-29, later):**
+- **Authentication** and **Authorization / tenant isolation** → **READY**: S1 and S2 are fixed, invites are emailed, and operator pages are isolated on their own hostname.
+- **Logging and monitoring** → **READY**: the uptime check is complete and the public status page is live.
+- **TLS / DNS / certificate renewal** and **Live host state** → verified live.
+- **Data privacy**: server-side masking is deployed, but the agent-side processor is still open.
+- **User experience**: platform internals are no longer shown to customer admins.
+- **Security (host)** is unchanged (S3 deferred).
+
 ---
 
 ## Security Audit
@@ -887,13 +1001,13 @@ Severity scale: Critical / High / Medium / Low. "Blocks launch" means it must be
 | S3 | **High** | Production host (`operations/incident-2026-10-14-github-worm.md`) | Argus runs on a host that had a remote-code beacon for 9 days, as a Docker-group user, beside public services, with no firewall. Owner items (revoke GitHub tokens, rotate secrets, rebuild decision) were open | Full compromise of Argus data, CA and customer agents' trust root if the host is still tainted | Rebuild on a dedicated fresh VPS from the S3 backups (rehearsed: 11 min); dedicated OS user; firewall allowing only 22 (key-only), 443, 17443; close the owner incident items | **Yes** |
 | S4 | **High** | `agent/internal/plan/plan.go:64-67, 205-210`; `collector/builder-config-*.yaml` | Default collection includes `/var/log/*.log`, syslog and the journal, with no redaction processor; customers can't remove defaults | Customer secrets and personal data (tokens in app logs, sudo commands, emails/IPs) stored in the SaaS; GDPR exposure | Add the OTel `redaction`/`transform` processor with default masks (bearer tokens, passwords, keys, emails); let customers exclude paths; document exactly what is collected | **Yes** — **Mitigated server-side, deployed 2026-11-29 (masking at ingest); agent-side processor still recommended** |
 | S5 | **High** | Windows agent (`agent/packaging/windows/install.ps1:10`, `agent/internal/control/control.go:56-58`) | Windows agent runs as LocalSystem, and policy may add log paths anywhere under `C:\ProgramData\` (deny-list matches names only) | An Argus admin, or anyone controlling the server, can read sensitive ProgramData files as SYSTEM | Narrow allowed Windows roots to log folders; run as a virtual service account; resolve links before checks | Yes for Windows customers |
-| S6 | **High** | `deploy/obs-dev/publish-agent-release.sh:41` | The collector binary's hash is computed **on the remote host** and then signed on the workstation | A compromised host gets its own collector signed, defeating the signed-update design | Build and hash the collector on the signing machine (or in CI), never on the server | **Yes** (given S3) |
+| S6 | **High** | `deploy/obs-dev/publish-agent-release.sh:41` | The collector binary's hash is computed **on the remote host** and then signed on the workstation | A compromised host gets its own collector signed, defeating the signed-update design | Build and hash the collector on the signing machine (or in CI), never on the server | **Yes** (given S3) — **Fixed 2026-11-29**: only locally built, workstation-hashed collectors are signed |
 | S7 | **High** | `cmd/obs-server/main.go:438-450` | RLS tenant pool is optional; without `OBS_APP_DATABASE_URL` the server only warns | A config slip silently disables database-level tenant isolation | Refuse to start without the tenant pool unless an explicit dev flag is set | Yes (cheap) |
 | S8 | Medium | `ui/signup.go:643`, `ui/account.go:115` | Password reset/change revokes only web sessions; mobile refresh tokens (30 days) survive; sessions in other workspaces survive | A stolen phone session persists after the user changes their password | Also revoke devices and refresh tokens, via the system pool | No (fix soon) |
 | S9 | Medium | `ui/auth.go:58, 125-150, 258` | Login throttling is per-IP and in memory, never evicted; no per-account lockout; device-login 2FA has no per-challenge attempt cap; `X-Real-IP` trusted from any private-range peer | Distributed password guessing; TOTP brute force by IP rotation; memory growth | Per-account throttling and TOTP attempt counter (in PostgreSQL, no new service); trust only the nginx address | No (fix soon) |
 | S10 | Medium | `cmd/obs-server/main.go:386` | UI server sets only `ReadHeaderTimeout` | Slow-body clients can tie up connections (nginx may mitigate: **[Not verified]**) | Add `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes` like the agent server | No |
 | S11 | Medium | `agent/internal/update/update.go:195-197, 327` | No downgrade protection; manifests never expire | Server can roll agents back to an old vulnerable signed release | Refuse lower versions unless a signed minimum-version or allow-downgrade flag is present | No |
-| S12 | Medium | `~/.argus-release/release-ed25519.pem` (workstation) | Single unencrypted signing key; no backup key pinned | Loss or theft of the key breaks or hijacks agent updates | Encrypt the key (age/passphrase), keep an offline backup key pinned in `keys.go` | No |
+| S12 | Medium | `~/.argus-release/release-ed25519.pem` (workstation) | Single unencrypted signing key; no backup key pinned | Loss or theft of the key breaks or hijacks agent updates | Encrypt the key (age/passphrase), keep an offline backup key pinned in `keys.go` | No — **2026-11-29:** the key was lost and replaced; still a single unencrypted key, **offline backup urgent** |
 | S13 | Medium | `agent/internal/helper/{dbuser,nginx}.go` | Root helper creates a DB user and edits nginx config **by default**; helper unit lacks capability/syscall restrictions | Unexpected changes on customer systems; larger blast radius | Make these opt-in (or clearly shown in the installer); add `CapabilityBoundingSet`, `SystemCallFilter` | No (product decision) |
 | S14 | Medium | `deploy/aws-backup/verify-restore.sh:40`, `restore.sh:15` | Backup decryption key lives on the production host | Host compromise = all backups readable | Run the weekly restore test on a different machine (or the free Lambda) | No |
 | S15 | Medium | `deploy/vulncheck.sh:9-10` | Vulnerability gate passes if `govulncheck` itself fails | A broken scan ships unscanned releases | Check the exit status; use `-format json` | No (1-line fix) |
@@ -977,7 +1091,7 @@ Severity scale: Critical / High / Medium / Low. "Blocks launch" means it must be
 
 **Needed before launch:** log redaction · a staging stack (can be a second Compose project on the new host) · a pre-deploy database backup step · customer-facing privacy documentation of what's collected · a working phone-width navigation menu.
 
-**Needed soon after:** CI on GitHub Actions (free minutes are enough for vet + tests) · E2E tests in the gate · PostgreSQL retention · a non-disruptive certificate renewal script · a public status page (it can be a static page; readiness gate F3).
+**Needed soon after:** CI on GitHub Actions (free minutes are enough for vet + tests) · E2E tests in the gate · PostgreSQL retention · a non-disruptive certificate renewal script · ~~a public status page~~ (**done 2026-11-29**: status.onebyphantom.com).
 
 **Not needed now (avoid):** Kubernetes, message queues, Redis, managed databases, paid APM/monitoring, multi-region, ClickHouse, a React rewrite.
 
@@ -1060,11 +1174,11 @@ All are within the existing stack. Only item 2 has a cost (a small VPS replacing
 | 1 | **Done and deployed (0.62.0-dev)** |
 | 2 | **Deferred by owner** (stays on the shared host for now) |
 | 3 | **Server-side masking deployed.** The agent-side processor and the customer-facing data list are still to do |
-| 4 | Open (needs the signing workstation) |
+| 4 | **Done 2026-11-29**: releases sign only collectors built and hashed on the workstation (agent 0.9.0) |
 | 5 | Open |
-| 6 | Open (the 0.62.0-dev deploy plan includes a DB backup first) |
+| 6 | **Done by procedure**: an encrypted DB backup ran before every deploy (0.62 → 0.69); not yet automated inside `push-server.sh` |
 | 7 | Open |
-| 8 | Domain moved and TLS verified; **uptime check: owner must re-run `deploy.sh`** |
+| 8 | **Done 2026-11-29**: domain moved, TLS verified, uptime check redeployed with content matching |
 
 **Where the decision stands after these fixes are deployed:**
 - **No anonymous-exploitable bug remains** among the findings.
@@ -1159,7 +1273,7 @@ flowchart LR
 - PostgreSQL pruning job + indexes + explicit pool size.
 - Fix phone-width navigation and hide Argus-internal items from customer admins (`REVIEW-POINTS.md` #36, #38, #47, #51).
 - Per-account login throttling (S9), downgrade protection (S11), installer signature check (S16).
-- Static status page (gate F3).
+- ~~Static status page (gate F3)~~: **done 2026-11-29** (status.onebyphantom.com).
 
 ## 6-Month Roadmap
 
@@ -1209,6 +1323,8 @@ Run during this audit on Go 1.27.4 (linux/amd64); no repo files were modified.
 | `collector/argusmetricsreceiver` | pass | clean | 1 package ok |
 
 **PostgreSQL integration suite** (`server/scripts/pgtest.sh`, throwaway local PostgreSQL 17 container): migration `0001` applied in one transaction and its verification script passed. **All 20 `internal/...` packages passed** against real PostgreSQL 17, with 0 failures. 4 tests were skipped because they need live external services (`TestSESLive`, `TestSuppressionListLive`, `TestLogSearchLiveVL`, `TestRenderPreview`). The container and network were removed afterwards.
+
+**Later runs (2026-11-29):** the full server suite and the agent suite pass after every change in the [later update](#platform-product-and-operations-update-2026-11-29-later), including the new tests listed there.
 
 **Not run:** E2E scripts (they need a live server and agent), the Android build, govulncheck (needs network access to the vuln DB from the release environment), and any live load test.
 
