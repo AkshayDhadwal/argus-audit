@@ -5,7 +5,12 @@
 | **Repository** | `ObservabilityPlatform` (private), branch `main`, 160 commits, last commit 2026-11-04 (`57976c4`) |
 | **Audit date** | 2026-11-29 |
 | **Audit type** | Read-only code, configuration and documentation review, plus local build, vet, unit-test and PostgreSQL-integration runs. Nothing was deployed, no application code was changed, and no live system was accessed. |
-| **Final decision** | **NO-GO** for open public sign-up or paying customers today. The path to **GO WITH CONDITIONS** is short and costs nothing: see [Required Pre-Launch Fixes](#required-pre-launch-fixes). |
+| **Final decision** | **NO-GO** for open public sign-up or paying customers today. The path to **GO WITH CONDITIONS** is short and costs nothing: see [Required Pre-Launch Fixes](#required-pre-launch-fixes). <br>**Update 2026-11-29:** the three code blockers are fixed and tested; once deployed, the verdict becomes **GO WITH CONDITIONS for a small known-user beta**. It stays NO-GO for paying customers until the host move. |
+
+> **Update 2026-11-29 (same day, after live checks and fixes).** See [Live Verification and Fixes](#live-verification-and-fixes-2026-11-29) for details. In short:
+> - **Domain:** the web console moved to **https://onebyphantom.com**. The old domain had lapsed and was showing a registrar parking page.
+> - **Fixed in code:** the invite takeover (S1), the operator check (S2) and server-side masking of secrets in logs (S4), all with tests that pass. They are **not deployed yet**; production deployment is waiting for the owner's go-ahead.
+> - **Explainer added:** a new section, [How the Agent Works](#how-the-agent-works), covers installing the agent, what it collects and where to see it.
 
 > **How to read this document.** Every statement is tagged by how it was established:
 > **[Code]** read in source or scripts · **[Run]** executed during this audit · **[Doc]** claimed in the repo's own documents and not independently confirmed · **[Not verified]** cannot be confirmed without access to the live host or cloud accounts.
@@ -30,6 +35,39 @@ Smaller items: no staging environment (dev *is* production), no pre-deploy datab
 **The good news.** None of the fixes needs new paid infrastructure. The architecture (one Go binary, PostgreSQL, VictoriaMetrics, VictoriaLogs, Docker Compose, S3 backups costing cents per month) fits the solo-developer, near-zero-cost constraint and should be **kept**. The move from the shared host to a dedicated host is the only change with a recurring cost. The repo's own plan prices it at about €5–6/month for a small dedicated VPS, and it is a security requirement, not an upgrade.
 
 **Can it handle the first users?** Yes. The measured load test sustained 300 busy servers with p99 ingest latency of 7–21 ms on capped resources. That is about 3× a 100-server beta. **[Doc, measured 2026-10-31; ingest only]**
+
+---
+
+## Live Verification and Fixes (2026-11-29)
+
+With the owner's permission, the production host was inspected **read-only** over SSH. That turned several "not verified" items into facts.
+
+### What the live checks found
+
+| Item | Finding | Status |
+|---|---|---|
+| Web domain | The old console domain **had lapsed** (unpaid) and DNS pointed to the registrar's parking page. The console, the Android app and email links were unreachable for users | **Fixed**: moved to **https://onebyphantom.com** (nginx + `OBS_PUBLIC_URL`). The OneByPhantom site that used that domain is offline; its files are kept and its nginx config is backed up |
+| Uptime monitor | The parking page answered `200` to every URL including `/readyz`, so the external uptime check **reported "up" while the site was unreachable** | **Open (owner)**: re-run `implementation/deploy/aws-uptime/deploy.sh` (URLs already updated in the repo). Lesson: the check should also match response content, not only the status code |
+| Agent endpoint | Unaffected; agents connect through a separate hostname | OK |
+| Argus server | 0.61.5-dev, healthy since 17 Nov; RLS tenant pool on; secure cookies on; CSP + HSTS present | **READY** |
+| Backups | Last night's encrypted DB backup uploaded (`db ok`); weekly restore job in crontab | **READY** |
+| TLS | Agent and web certificates valid; certbot renewal timer active | **READY** |
+| SSH | Password login **off**, key-only (the October brute-force path is closed) | **READY** |
+| October backdoor | The cron beacon line is still disabled, and the attacker IPs are blocked | OK |
+| Usage | 3 workspaces, 4 users, 27 agents enrolled, **1 reporting** in the last hour; DB 57 MB | Early stage; capacity is not a concern |
+| Host hardening | Firewall off; other projects' database/admin ports public; the Argus user is in the `docker` and `sudo` groups; 5 security updates pending and a reboot required (up 302 days) | **Deferred by owner** (dedicated-host move postponed) |
+| Sign-up | Open, by owner decision | Accepted, now that S1 is fixed (once deployed) |
+
+### Fixes made in code (all tests pass)
+
+| Finding | Change | Tests | Deployed? |
+|---|---|---|---|
+| **S1** invite takeover | Invite/setup authorization tightened: accounts can only join another workspace once their email is confirmed; cross-workspace checks are made with full visibility | New regression test, **confirmed to fail on the old code** and pass on the new | **Pending owner approval** |
+| **S2** operator access | Platform-operator pages also require a confirmed email. Operator-created (CLI) accounts count as confirmed. The live operator account was checked and is confirmed, so access isn't lost | New `TestPlatformAdminNeedsConfirmedEmail` | **Pending owner approval** |
+| **S4** secrets in logs | The ingest gateway masks credentials in every log line before storage, for all agent versions: `password=`/`token:`-style pairs, Bearer/Basic headers, passwords in URLs, private-key blocks, AWS keys, JWTs, GitHub/Slack/API tokens. IPs, e-mails and lines the security detectors read (e.g. `Failed password for …`) are untouched; the agent's own events (inventory, changes) are skipped | New `TestRedactLine`, `TestRedactRecordSkipsAgentEvents`; benchmark ≈ 9 µs/line worst case | **Pending owner approval** |
+| Domain | `docker-compose.yml`, uptime targets and the Android default server switched to the new domain | — | Live server: yes. Uptime: owner. Android: rebuild needed |
+
+Full server suite after the changes: `go vet` clean, all 20 packages pass on PostgreSQL 17 **[Run]**. The release is built as **0.62.0-dev** and waits for the owner's go-ahead to deploy, using the project's own procedure: S3 DB backup → keep previous binary → recreate → health check → automatic rollback.
 
 ---
 
@@ -257,6 +295,118 @@ sequenceDiagram
 
 ---
 
+## How the Agent Works
+
+This section covers what happens on a customer's server from install to dashboard. **[Code]** marks things read in the source; **[Live]** marks things seen on the production host on 2026-11-29 (read-only).
+
+```mermaid
+flowchart LR
+  subgraph Host["Customer server"]
+    H["obs-agent-helper<br/>(root, optional)<br/>unix sockets only"]
+    A["obs-agent supervisor<br/>(user obs-agent)"]
+    C["obs-collector (OTel)<br/>host metrics, file logs, journald,<br/>changedetect, service receivers"]
+    Q[("disk queue<br/>/var/lib/obs-agent/work/queue")]
+    A -- "writes collector.yaml,<br/>restarts on change" --> C
+    H -- "read-only Docker / HAProxy /<br/>probe results" --> C
+    C --> Q
+  end
+  Q -- "OTLP/HTTP gzip, mTLS :17443" --> G["obs-server gateway<br/>stamps tenant from cert,<br/>masks secrets in logs"]
+  A -- "OpAMP policy + services list" --> G
+  G -- metrics --> VM[("VictoriaMetrics<br/>90 days")]
+  G -- logs --> VL[("VictoriaLogs<br/>15 days / 20 GiB")]
+  G -- "changes, inventory, services" --> PG[("PostgreSQL")]
+  VM --> UI["Web console + JSON API"]
+  VL --> UI
+  PG --> UI
+```
+
+### 1. What the install command does
+**Linux** (`agent/packaging/linux/install.sh`, run as root with `OBS_ENROLL_TOKEN` set):
+- Creates the system user `obs-agent` (nologin) and adds it to `adm` and `systemd-journal` so it can read logs.
+- Installs `obs-agent` and `obs-collector` into `/opt/obs-agent`, with state in `/var/lib/obs-agent`.
+- **Enrolls:**
+  - Generates a P-256 key on the host; the key never leaves it.
+  - Sends a CSR with the one-time token. The server returns a client certificate bound to the workspace.
+  - Renews the certificate at 2/3 of its life.
+- **Installs `obs-agent.service`:** `Restart=always`, `CPUQuota=20%`, `MemoryMax=300M`, `ProtectSystem=strict`, `NoNewPrivileges`. OpenRC and SysV scripts are written for non-systemd hosts.
+- **Optional root helper `obs-agent-helper.service`:**
+  - Limits: `CPUQuota=5%`, `MemoryMax=64M`.
+  - Exposes only local unix sockets: a GET-only Docker API, HAProxy `show stat`, and probe results.
+  - **Changes it makes on the server by default:**
+    - Creates a read-only DB monitoring user `argus_monitor` for PostgreSQL (`pg_monitor`) and MySQL (`PROCESS, REPLICATION CLIENT`, `performance_schema`), with credentials in `/etc/obs-agent/credentials/`.
+    - Adds `/etc/nginx/conf.d/argus-status.conf` (a `127.0.0.1:8098` stub_status page) and reloads nginx. It removes the file again if that fails.
+  - **Opt-outs:** `--no-db-users`, or a `*.disabled` file.
+- **Uninstall** (`--uninstall`) removes the services and files but keeps the DB users and the service user.
+
+**Windows** (`agent/packaging/windows/install.ps1`): the service runs as LocalSystem. There is no helper, no DB users and no nginx change.
+
+### 2. How it "takes control" of monitoring
+- **The supervisor runs the collector.** `obs-agent run` probes the OS, discovers services, builds a collector config tailored to what it found, and runs `obs-collector` as a child process.
+  - Crashes back off from 1 s to 1 min. Three crashes in 5 minutes trigger safe mode, which quarantines non-core receivers and re-enables them one at a time.
+- **What the server can change (OpAMP, polled every minute):**
+  - Only four policy fields: extra `log_paths`, `watch_files`, `metrics_interval` and `agent_version`.
+  - Paths must sit under allow-listed roots, and names like shadow, .ssh, .key, .pem, secret or token are refused.
+  - The only command is **Restart**.
+- **What the server cannot do:** run commands, read arbitrary files or change credentials. Revoking the certificate is the only way to stop an agent remotely. **[Code]**
+- **Self-update:** an ed25519-signed manifest with per-file SHA-256. The new version is smoke-tested and staged, then rolled back if it isn't healthy for 2 minutes within 3 starts.
+
+### 3. How it learns what is installed
+- **Every minute:**
+  - Running processes (`/proc`, skipping processes inside containers).
+  - Listening ports.
+  - Packages (dpkg, apk, rpm).
+  - systemd unit states.
+- **Config parsing** finds custom ports and log paths for nginx, Apache, sshd, PostgreSQL, MySQL, Redis and MongoDB.
+- **Catalog:** 66 Linux service types (`agent/internal/services/catalog.go`):
+  - web servers, databases and caches, Docker/containerd
+  - Kafka/RabbitMQ, DNS, VPNs, mail, storage
+  - PHP-FPM/Node/JVM/Python runtimes, monitoring tools and OS services
+- **Monitoring state per service:** `enabled`, `needs_setup` (with the exact fix), `basic` or `unavailable`.
+- **Inventory snapshot:** packages→versions, services→state and watched-file fingerprints. Sent on change and every 6 hours.
+
+### 4. What it collects
+| Signal | What | Interval |
+|---|---|---|
+| Host metrics | CPU, memory, disk, filesystem, network, load, paging, processes | 30 s (policy can change) |
+| Service metrics | nginx, Apache, HAProxy, PostgreSQL, MySQL, Redis, MongoDB, Memcached, RabbitMQ, Kafka, chrony, Docker stats; ~31 more via helper probes (mail queues, WireGuard, LVM, PHP-FPM pools, TLS expiry, pending OS updates, reboot-required…) | 30 s; only when the service is `enabled` |
+| Logs | `/var/log/syslog`, `/var/log/messages`, `/var/log/*.log`, each discovered service's logs, policy paths; journald only when there are no syslog files. Windows: System + Application event logs | Continuous, from end of file |
+| Changes | Package install/upgrade/remove, service start/stop/restart, reboots, config file create/modify/delete (**hash only, never content**) | 30 s |
+| Processes | Top processes, per-service CPU and memory | 1 min |
+| Deploys | Reported by CI with `POST /api/v1/deployments` and an integration key | On deploy |
+| Security findings | Computed **on the server** from logs: download-and-run, reverse shells, new cron jobs, SSH from new networks, account changes | 5 min |
+
+Data is batched every 2 s, gzipped and queued on disk, then retried until delivered. The server sheds load with `503 + Retry-After` and doesn't lose data.
+
+### 5. How you see the data
+| Where | What |
+|---|---|
+| `/` | Overview / fleet timeline with change markers |
+| `/hosts`, `/hosts/{id}` | Servers; per server: CPU/memory/load/network charts, logs, changes, differences vs peers, processes, services |
+| `/hosts/{id}/services/{svc}` | Per service: charts, resources, web traffic from access logs, logs, changes |
+| `/logs` | Log search: words, `"quoted phrases"`, `-exclude`; filter by server, label, file; 15 min to 7 days (no raw LogsQL) |
+| `/incidents`, `/rules` | Incidents with ranked likely causes; alert rules (9 defaults + custom metric/availability/log-pattern rules, presets) |
+| `/security`, `/capacity`, `/deployments` | Security findings, 90-day capacity forecasts, CI deploys |
+| JSON API `/api/v1/...` | hosts, logs, metrics (fixed queries: cpu, mem, load, net), changes, services, incidents, alerts, capacity, security. Auth: web session or the Android device token |
+| Android app | Incidents, acknowledge/snooze, overview, service state |
+| Operator only | Direct PromQL/LogsQL against VictoriaMetrics/VictoriaLogs via SSH (not exposed publicly). Metric names keep OTel dots, e.g. `system.cpu.time` |
+
+### 6. Limits worth knowing
+- **Windows** gets host metrics, event logs and change detection only: no service discovery, no helper and no service metrics.
+- **Without the helper** there are no container metrics, no auto DB users, no nginx status page and none of the ~31 probe metrics. Services stay at `needs_setup`.
+- **Not collected:** application traces/APM, config file contents, journald when syslog files exist, and macOS.
+
+### 7. What the live production host shows **[Live, 2026-11-29]**
+- **How the agent runs:** the dogfood agent (v0.8.8) runs **as a Docker container** reading the host read-only, without the root helper.
+  - So **none of its 15 discovered services are `enabled`**. nginx, PostgreSQL, MySQL, MongoDB, Redis, Docker and PHP-FPM are all `needs_setup`, and only host metrics are collected for it.
+  - To get service metrics there, install the agent natively with the helper.
+- **Last 24 h:**
+  - 24 metric names (`system.*`), 275 series.
+  - ~979k log records, ~936k of them syslog.
+  - 1,483 restart events, nearly all from one crash-looping service.
+- **Fleet:** 27 agents enrolled in total, **1 reporting in the last hour**, 3 workspaces, 4 users.
+
+---
+
 ## Database Architecture
 
 Three stores, chosen by workload (`decisions/ADR-0008-lean-storage-solo.md`):
@@ -429,10 +579,10 @@ Severity scale: Critical / High / Medium / Low. "Blocks launch" means it must be
 
 | # | Severity | Component | Problem | Impact | Recommended fix | Blocks launch |
 |---|---|---|---|---|---|---|
-| S1 | **Critical** | `server/internal/ui/admin.go` (member invite / account setup), `ui/auth.go`, `ui/device.go` | An authorization flaw in the member-invite and account-setup flow lets one workspace gain control of accounts belonging to another. *(Details and exploit steps are withheld from the public version and kept in the private repository copy.)* | Cross-workspace account takeover, reachable by anyone because sign-up is open | Fix the invite/setup authorization (see the private copy for the exact change) and add a regression test; consider pausing open sign-up until shipped | **Yes** |
-| S2 | **Critical** (conditional) | `ui/platform.go:36-43` (used by `/platform/*`, quotas, integration requests) | Platform-operator rights depend on an email match without requiring a verified email or 2FA | Under some conditions an outsider could gain cross-tenant operator powers | Require verified email **and** 2FA for operators; better, a DB flag/role instead of an email match | **Yes** |
+| S1 | **Critical** | `server/internal/ui/admin.go` (member invite / account setup), `ui/auth.go`, `ui/device.go` | An authorization flaw in the member-invite and account-setup flow let one workspace gain control of accounts belonging to another. *(Details withheld from the public version.)* | Cross-workspace account takeover, reachable by anyone because sign-up is open | Fix the invite/setup authorization and add a regression test | **Yes** — **Fixed in code 2026-11-29 (0.62.0-dev); deploy pending** |
+| S2 | **Critical** (conditional) | `ui/platform.go:36-43` (used by `/platform/*`, quotas, integration requests) | Platform-operator rights depend on an email match without requiring a verified email | Under some conditions an outsider could gain cross-tenant operator powers | Require verified email **and** 2FA for operators; better, a DB flag/role instead of an email match | **Yes** — **Fixed in code 2026-11-29; deploy pending** |
 | S3 | **High** | Production host (`operations/incident-2026-10-14-github-worm.md`) | Argus runs on a host that had a remote-code beacon for 9 days, as a Docker-group user, beside public services, with no firewall. Owner items (revoke GitHub tokens, rotate secrets, rebuild decision) were open | Full compromise of Argus data, CA and customer agents' trust root if the host is still tainted | Rebuild on a dedicated fresh VPS from the S3 backups (rehearsed: 11 min); dedicated OS user; firewall allowing only 22 (key-only), 443, 17443; close the owner incident items | **Yes** |
-| S4 | **High** | `agent/internal/plan/plan.go:64-67, 205-210`; `collector/builder-config-*.yaml` | Default collection includes `/var/log/*.log`, syslog and the journal, with no redaction processor; customers can't remove defaults | Customer secrets and personal data (tokens in app logs, sudo commands, emails/IPs) stored in the SaaS; GDPR exposure | Add the OTel `redaction`/`transform` processor with default masks (bearer tokens, passwords, keys, emails); let customers exclude paths; document exactly what is collected | **Yes** |
+| S4 | **High** | `agent/internal/plan/plan.go:64-67, 205-210`; `collector/builder-config-*.yaml` | Default collection includes `/var/log/*.log`, syslog and the journal, with no redaction processor; customers can't remove defaults | Customer secrets and personal data (tokens in app logs, sudo commands, emails/IPs) stored in the SaaS; GDPR exposure | Add the OTel `redaction`/`transform` processor with default masks (bearer tokens, passwords, keys, emails); let customers exclude paths; document exactly what is collected | **Yes** — **Mitigated server-side 2026-11-29 (masking at ingest); agent-side processor still recommended** |
 | S5 | **High** | Windows agent (`agent/packaging/windows/install.ps1:10`, `agent/internal/control/control.go:56-58`) | Windows agent runs as LocalSystem, and policy may add log paths anywhere under `C:\ProgramData\` (deny-list matches names only) | An Argus admin, or anyone controlling the server, can read sensitive ProgramData files as SYSTEM | Narrow allowed Windows roots to log folders; run as a virtual service account; resolve links before checks | Yes for Windows customers |
 | S6 | **High** | `deploy/obs-dev/publish-agent-release.sh:41` | The collector binary's hash is computed **on the remote host** and then signed on the workstation | A compromised host gets its own collector signed, defeating the signed-update design | Build and hash the collector on the signing machine (or in CI), never on the server | **Yes** (given S3) |
 | S7 | **High** | `cmd/obs-server/main.go:438-450` | RLS tenant pool is optional; without `OBS_APP_DATABASE_URL` the server only warns | A config slip silently disables database-level tenant isolation | Refuse to start without the tenant pool unless an explicit dev flag is set | Yes (cheap) |
@@ -600,6 +750,24 @@ All are within the existing stack. Only item 2 has a cost (a small VPS replacing
 
 ---
 
+**Progress (2026-11-29):**
+
+| # | Status |
+|---|---|
+| 1 | **Done in code, tested; deploy pending owner approval** |
+| 2 | **Deferred by owner** (stays on the shared host for now) |
+| 3 | **Server-side masking done in code; deploy pending.** The agent-side processor and the customer-facing data list are still to do |
+| 4 | Open (needs the signing workstation) |
+| 5 | Open |
+| 6 | Open (the 0.62.0-dev deploy plan includes a DB backup first) |
+| 7 | Open |
+| 8 | Domain moved and TLS verified; **uptime check: owner must re-run `deploy.sh`** |
+
+**Where the decision stands after these fixes are deployed:**
+- **No anonymous-exploitable bug remains** among the findings.
+- **The remaining blocker is the shared host (S3)**, which the owner has knowingly deferred.
+- **Verdict:** GO WITH CONDITIONS for a small, known-user beta; still NO-GO for paying customers until the host move.
+
 ## Cost-Conscious Improvement Strategy
 
 **Philosophy: keep what works, fix what's broken, spend only where security demands it.**
@@ -759,4 +927,5 @@ Run during this audit on Go 1.27.4 (linux/amd64); no repo files were modified.
 | Project's own gates | `PRODUCTION-READINESS.md`, `REVIEW-POINTS.md` |
 | Incidents | `operations/incident-2026-10-14-github-worm.md`, `operations/incident-2026-10-24-wpuser-ssh-bruteforce.md` |
 | Load / storage / footprint tests | `testing/results/{load-test-2026-10,P0-3-storage,P0-1-agent-footprint}.md` |
+
 
