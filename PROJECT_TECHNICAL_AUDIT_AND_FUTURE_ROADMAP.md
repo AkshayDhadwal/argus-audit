@@ -522,6 +522,47 @@ flowchart TD
 - **Steps** are exact commands for that server's OS and version, generated from facts, plus a **"Check again"** button. The AI re-runs the read-only check and closes the task when it passes.
 - **"Let Argus do it"** appears only when `action_id` is one of the pre-built helper actions shipped in the signed agent. Today's candidates: create the read-only PostgreSQL/MySQL monitor user, and add the localhost nginx status page. It requires an owner or admin with step-up, and it's audited. **AI-written commands are never executed.**
 
+### Example: "Create an Argus monitoring user in PostgreSQL" (confirmed by the owner)
+
+1. **Facts:** PostgreSQL 16 is running on port 5432, owned by `postgres`, and no `/etc/obs-agent/credentials/postgresql.yaml` exists.
+2. **AI proposes** a PostgreSQL receiver on `127.0.0.1:5432`, plus a **task**, since the receiver needs a login:
+
+   > **Create a read-only Argus user in PostgreSQL** (server `web-1`)
+   > Why: database metrics (connections, locks, slow queries, replication) need a read-only login.
+   > **Option A: let Argus do it** (owner/admin, step-up). The helper creates `argus_monitor` with only `pg_monitor`, a random password kept on this server (`/etc/obs-agent/credentials/postgresql.yaml`, 0640 root:obs-agent), and nothing sent to Argus.
+   > **Option B: do it yourself:**
+   > ```sql
+   > CREATE ROLE argus_monitor LOGIN PASSWORD '<choose one>';
+   > GRANT pg_monitor TO argus_monitor;
+   > ```
+   > then write `username`/`password` into `/etc/obs-agent/credentials/postgresql.yaml`.
+   > **Check again** → Argus tests the login on 127.0.0.1 and closes the task.
+3. **After the check passes,** the receiver is applied (validated, with rollback) and metrics start within a minute.
+4. **Undo:** the task offers "Remove the Argus user" (`DROP ROLE argus_monitor`, also a pre-built action).
+
+**Why this improves on today:** the helper currently creates these users **automatically** (finding S13). In the new flow they're created only after an explicit approval, and the customer can see and audit them.
+
+**When "Let Argus do it" isn't offered** (the AI says why, and only Option B is shown):
+- the database is remote or managed (e.g. RDS), or runs in a container;
+- the local admin needs a password;
+- the user turned off pre-built actions.
+
+**Pre-built action catalog** (fixed code in the signed agent, typed parameters checked against facts, idempotent, each with an undo):
+
+| Action | Grants / change | Undo |
+|---|---|---|
+| PostgreSQL monitor user | `pg_monitor` only | drop role |
+| MySQL/MariaDB monitor user | `PROCESS, REPLICATION CLIENT, SELECT ON performance_schema.*` | drop user |
+| MongoDB monitor user | built-in `clusterMonitor` role | drop user |
+| Redis ACL user | `+info +ping +config|get -@all` read-only commands | `ACL DELUSER` |
+| RabbitMQ monitor user | `monitoring` tag, no vhost permissions | delete user |
+| nginx status page | `127.0.0.1:8098/nginx_status`, localhost only (exists today) | remove file, reload |
+| Apache `mod_status` | `127.0.0.1` only `server-status` | remove conf, reload |
+| PHP-FPM status path | `pm.status_path` in the pool, read over FastCGI | revert line, reload |
+| Log read access | ACL `r` for `obs-agent` on one discovered log file/dir | remove ACL |
+
+Anything not in this catalog stays a manual task with steps. The catalog only grows through a signed agent release.
+
 ### Read-only checks the AI may request (Level 2, compiled into the agent)
 `list_listeners` (port → process), `service_status <unit>`, `read_config <discovered config path>` (masked, size-capped), `test_endpoint <loopback url>`, `log_tail <discovered log> <n>` (masked), `package_info <name>`, `disk_usage`, `top_processes`. Arguments must refer to things already in the facts snapshot; anything else is refused by the agent.
 
