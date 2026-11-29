@@ -5,12 +5,14 @@
 | **Repository** | `ObservabilityPlatform` (private), branch `main`, 160 commits, last commit 2026-11-04 (`57976c4`) |
 | **Audit date** | 2026-11-29 |
 | **Audit type** | Read-only code, configuration and documentation review, plus local build, vet, unit-test and PostgreSQL-integration runs. Nothing was deployed, no application code was changed, and no live system was accessed. |
-| **Final decision** | **NO-GO** for open public sign-up or paying customers today. The path to **GO WITH CONDITIONS** is short and costs nothing: see [Required Pre-Launch Fixes](#required-pre-launch-fixes). <br>**Update 2026-11-29:** the three code blockers are fixed and tested; once deployed, the verdict becomes **GO WITH CONDITIONS for a small known-user beta**. It stays NO-GO for paying customers until the host move. |
+| **Final decision** | **NO-GO** for open public sign-up or paying customers today. The path to **GO WITH CONDITIONS** is short and costs nothing: see [Required Pre-Launch Fixes](#required-pre-launch-fixes). <br>**Update 2026-11-29:** the three code blockers are fixed and deployed; the verdict is now **GO WITH CONDITIONS for a small known-user beta**. It stays NO-GO for paying customers until the host move. |
 
 > **Update 2026-11-29 (same day, after live checks and fixes).** See [Live Verification and Fixes](#live-verification-and-fixes-2026-11-29) for details. In short:
 > - **Domain:** the web console moved to **https://onebyphantom.com**. The old domain had lapsed and was showing a registrar parking page.
-> - **Fixed in code:** the invite takeover (S1), the operator check (S2) and server-side masking of secrets in logs (S4), all with tests that pass. They are **not deployed yet**; production deployment is waiting for the owner's go-ahead.
+> - **Fixed in code:** the invite takeover (S1), the operator check (S2) and server-side masking of secrets in logs (S4), all with tests that pass. **Deployed** as 0.62.0-dev the same day, after a pre-deploy S3 backup.
 > - **Explainer added:** a new section, [How the Agent Works](#how-the-agent-works), covers installing the agent, what it collects and where to see it.
+> - **Merged and deployed:** the fixes are merged to `main` and deployed (server 0.62.0-dev).
+> - **New sections:** a [Service Discovery Re-Audit](#service-discovery-re-audit-2026-11-29) with 3 high-severity agent issues, and an [AI Agent Integration Assessment](#ai-agent-integration-assessment-bedrock-gpt-oss-120b-read-only) for Bedrock gpt-oss-120b.
 
 > **How to read this document.** Every statement is tagged by how it was established:
 > **[Code]** read in source or scripts · **[Run]** executed during this audit · **[Doc]** claimed in the repo's own documents and not independently confirmed · **[Not verified]** cannot be confirmed without access to the live host or cloud accounts.
@@ -62,12 +64,12 @@ With the owner's permission, the production host was inspected **read-only** ove
 
 | Finding | Change | Tests | Deployed? |
 |---|---|---|---|
-| **S1** invite takeover | Invite/setup authorization tightened: accounts can only join another workspace once their email is confirmed; cross-workspace checks are made with full visibility | New regression test, **confirmed to fail on the old code** and pass on the new | **Pending owner approval** |
-| **S2** operator access | Platform-operator pages also require a confirmed email. Operator-created (CLI) accounts count as confirmed. The live operator account was checked and is confirmed, so access isn't lost | New `TestPlatformAdminNeedsConfirmedEmail` | **Pending owner approval** |
-| **S4** secrets in logs | The ingest gateway masks credentials in every log line before storage, for all agent versions: `password=`/`token:`-style pairs, Bearer/Basic headers, passwords in URLs, private-key blocks, AWS keys, JWTs, GitHub/Slack/API tokens. IPs, e-mails and lines the security detectors read (e.g. `Failed password for …`) are untouched; the agent's own events (inventory, changes) are skipped | New `TestRedactLine`, `TestRedactRecordSkipsAgentEvents`; benchmark ≈ 9 µs/line worst case | **Pending owner approval** |
+| **S1** invite takeover | Invite/setup authorization tightened: accounts can only join another workspace once their email is confirmed; cross-workspace checks are made with full visibility | New regression test, **confirmed to fail on the old code** and pass on the new | **Deployed 0.62.0-dev** |
+| **S2** operator access | Platform-operator pages also require a confirmed email. Operator-created (CLI) accounts count as confirmed. The live operator account was checked and is confirmed, so access isn't lost | New `TestPlatformAdminNeedsConfirmedEmail` | **Deployed 0.62.0-dev** |
+| **S4** secrets in logs | The ingest gateway masks credentials in every log line before storage, for all agent versions: `password=`/`token:`-style pairs, Bearer/Basic headers, passwords in URLs, private-key blocks, AWS keys, JWTs, GitHub/Slack/API tokens. IPs, e-mails and lines the security detectors read (e.g. `Failed password for …`) are untouched; the agent's own events (inventory, changes) are skipped | New `TestRedactLine`, `TestRedactRecordSkipsAgentEvents`; benchmark ≈ 9 µs/line worst case | **Deployed 0.62.0-dev** |
 | Domain | `docker-compose.yml`, uptime targets and the Android default server switched to the new domain | — | Live server: yes. Uptime: owner. Android: rebuild needed |
 
-Full server suite after the changes: `go vet` clean, all 20 packages pass on PostgreSQL 17 **[Run]**. The release is built as **0.62.0-dev** and waits for the owner's go-ahead to deploy, using the project's own procedure: S3 DB backup → keep previous binary → recreate → health check → automatic rollback.
+Full server suite after the changes: `go vet` clean, all 20 packages pass on PostgreSQL 17 **[Run]**. The release **0.62.0-dev was deployed**, using the project's own procedure: S3 DB backup → keep previous binary → recreate → health check → automatic rollback.
 
 ---
 
@@ -407,6 +409,126 @@ Data is batched every 2 s, gzipped and queued on disk, then retried until delive
 
 ---
 
+## Service Discovery Re-Audit (2026-11-29)
+
+An independent audit of `agent/internal/services`, `cmd/obs-agent/discovery.go`, `internal/plan`, the helper and `server/internal/svcreg`.
+- **Method:** findings were verified by code reading or by throwaway tests run on a copy of the module; H1 and H2 were re-checked by hand.
+- **Existing tests:** the `services`, `plan` and `helper` tests pass, with 62.5% statement coverage in `services`. The server `svcreg` test only runs with a database: it passes in the PostgreSQL suite and is skipped without one.
+
+**Verdict:** the design is sound (catalog-driven, credentials never leave the host, tight helper allow-lists, no XSS or injection path on the server). However, **three high-severity defects should be fixed before customers rely on it**.
+
+| # | Severity | Where | Problem and failure scenario | Fix |
+|---|---|---|---|---|
+| H1 | **High** | `agent/internal/services/probes.go:31`; `agent/internal/helper/helper.go:92-96` | **Connection and goroutine leak.** Every helper-socket probe builds a new HTTP transport whose keep-alive connection is never closed, and the helper's servers have no idle timeout. A throwaway test showed 200 calls left about 600 goroutines and 400 file descriptors. With ~30 probe-backed services checked every minute, the agent and the root helper slowly exhaust memory and fds on a typical host | One shared transport (or `DisableKeepAlives`); `IdleTimeout` on the helper servers; query `metrics.sock` once per discovery run |
+| H2 | **High** | `agent/internal/services/configparse.go`, `probeAddr` | **A local unprivileged user on a monitored server can influence where the agent sends monitoring credentials.** *(Details withheld from the public version until an agent release fixes it.)* | Trust discovery facts only from processes owned by the service's user or root; only send credentials to verified local listeners |
+| H3 | **High** | `agent/internal/services/discover.go:127-129`; `server/internal/alerting/evaluator.go:389` | **Crashes of services installed without a package are never alerted.** A service with no running process and no package is dropped from the report, and "service stopped" alerts only fire on `status='stopped'`. Kafka (no package entry), any Node/Java/Python app, or nginx/PostgreSQL built under `/usr/local` or `/opt` simply disappears and becomes "removed" 15 minutes later, with **no alert** | The agent remembers services it has seen and reports them as `stopped` for N hours; the server treats a previously running service that goes missing as stopped (alertable) before "removed" |
+| M1 | Medium | `cmd/obs-agent/discovery.go:64-70`, `Signature` | Any discovery change restarts the whole collector, without debounce: a cron-started Java/Node job, a slow probe or a helper blip causes restart storms | Require 2–3 consecutive identical runs; restart only if the rendered collector config changed |
+| M2 | Medium | `Signature` | A rotated DB/Redis password isn't picked up until something unrelated changes | Include a hash of the credentials file in the signature |
+| M3 | Medium | data model; `catalog.go:56`; `helper/dbuser.go:36` | Multiple instances collapse into one (two PostgreSQL clusters → one row, only one probed; clusters not named `main` missed; helper assumes port 5432) | Key instances by unit or port; glob `/etc/postgresql/*/*/`; helper reads the real port |
+| M4 | Medium | `discover.go:162-178` | On Debian, the `postgresql.service` wrapper is always "active", so a crashed cluster unit (`postgresql@16-main`) is never checked | Check instance units first; count processes from the unit's cgroup |
+| M5 | Medium | `discover.go:283`; `server/internal/svcreg/svcreg.go:111` | A raw Redis reply containing a NUL byte makes PostgreSQL reject the whole report, so every service on the host goes stale and then "removed" | Strip control characters on the agent; rune-safe cuts and NUL stripping on the server |
+| M6 | Medium | `readProcs`, `readListening` | With `/proc` mounted `hidepid=2`, every service flips to stopped, causing an alert storm with no explanation | Detect it, report "degraded", and suppress status transitions |
+| M7 | Medium | `discover.go:516-526` | RPM hosts run 108 `rpm -q` processes every minute, contending with dnf for the rpm lock | One `rpm -qa --qf …`, cached by the rpmdb modification time |
+| M8 | Medium | `existing`/`readFacts` with `--root /hostfs` | In container mode, absolute symlinks (Debian `sites-enabled/default`) resolve inside the container, so vhost ports and logs are missed. This partly explains the live host's `needs_setup` results | Resolve symlinks relative to the host root; document `--network host` |
+| M9 | Medium | `agent/internal/helper/helper.go:131` | The "read-only" Docker view returns container environment variables (often secrets) to the agent user | Filter `Config.Env` from responses |
+| L1–L10 | Low | various | Missing container cgroup patterns (systemd-nspawn, nerdctl); no `include` following in configs; port ownership not checked and no UDP ports; catalog missing `postgresql-18` and `php8.4/8.5-fpm`; substring command-line matching (spoofable, false positives); unit state and version not in the change signature; serial probes can exceed a minute; server accepts `.` in service IDs that the UI can't open; RabbitMQ password in the URL; log globs follow symlinks | See the prioritised list below |
+
+**Coverage gaps (product):**
+- Unknown systemd units and unknown listeners aren't surfaced as services.
+- Docker/compose and Kubernetes workloads get container metrics only.
+- Snap services vanish when stopped.
+- Common software is missing from the catalog: Elasticsearch, Tomcat, ZooKeeper, Cassandra, pgbouncer, Varnish, Traefik, Envoy, keepalived, etcd, Consul, Vault.
+- No Windows discovery.
+
+**Prioritised fixes:**
+- **Quick wins (hours):** H1; H2; M5; M2; M1 debounce; probe once per run (L7); RabbitMQ basic auth (L9); catalog and unit-order updates (L4, M4); cgroup patterns (L1).
+- **Larger:** H3 "stopped" semantics; socket-to-process attribution and a multi-instance model (M3, L3); a single rpm query (M7); hidepid detection (M6); include-following parsers (L2); root-relative symlinks (M8); surfacing unrecognised services; adversarial, multi-instance and rpm/apk tests.
+
+**Delivery note:** H1–H3 and most M items are **agent-side**. They need an agent release signed with the release key, which lives on the owner's workstation. M5's server half can ship with the next server release.
+
+**Why this matters for the AI agent below:** any Level 2 "read-only check" that takes a service or unit name must validate it against discovery. Spoofable discovery (H2, L5) would then let a local user steer what the AI inspects, so fix H2 and L5 before Level 2.
+
+---
+
+## AI Agent Integration Assessment (Bedrock gpt-oss-120b, read-only)
+
+**Goal stated by the owner (2026-11-29):** an AI agent that analyses a server using **read-only** checks, with **Amazon Bedrock `gpt-oss-120b`** as the model.
+
+### Current state **[Code]**
+- **No AI code exists** in the repository (no Bedrock, OpenAI or Anthropic client; no `OBS_AI_*` setting).
+- **Policy already decided:** ADR-0007 says AI is an optional explanation layer over deterministic evidence, off by default, citing its evidence, and never required for core functions. `REVIEW-POINTS.md` #16 proposes three levels: *Ask* → *Investigate* → *Fix*.
+- **Today the server cannot make an agent run anything.** The control channel accepts only a policy (paths, interval, version) and a Restart (`agent/internal/control/control.go`). The root helper runs ~30 commands that are **hard-coded in the agent binary** with fixed arguments and a clean environment (`agent/internal/helper/probes.go:641-657`). This property is the agent's main security guarantee, and the October 2026 compromise abused exactly the kind of remote-command channel the agent deliberately lacks.
+
+### Model facts (from AWS documentation, retrieved 2026-11-29)
+| Item | Value | Implication |
+|---|---|---|
+| Model ID | `openai.gpt-oss-120b-1:0` on `bedrock-runtime` (Converse, InvokeModel, Chat Completions); `openai.gpt-oss-120b` on `bedrock-mantle` (Responses, Chat Completions) | Pick one endpoint and keep it behind an interface |
+| Regions | 18 in-region endpoints including **ap-south-1** and **eu-central-1**; no cross-region profiles for commercial regions | Data can stay in the region Argus already uses (backups in eu-central-1, SES in ap-south-1) |
+| Context / output | 128K tokens / 16K | Enough for an incident evidence bundle; don't send raw log dumps |
+| Reasoning | On by default, effort low / medium / high | Use **low** by default (cost, latency) |
+| Tool calling | Listed as supported for the **mantle** endpoint; not listed for `bedrock-runtime` | **Verify with a small spike before building.** If Converse tool use isn't available, use mantle Chat Completions function calling |
+| Guardrails | Supported on runtime | Optional, extra cost; not required for read-only use |
+| Lifecycle | Launched 2025-08-05; "EOL no sooner than 2026-08-05" (that date has passed; status still Active) | **Deprecation risk:** make the model ID configuration, not code |
+| Pricing | Usage-based (per token); AWS's page wasn't checked here and **no figure is assumed** | Needs per-workspace caps and a budget alarm (below) |
+
+### Recommended architecture (no new infrastructure)
+
+```mermaid
+flowchart LR
+  U["User on a server page:<br/>'Why is nginx returning 502?'"] --> S["obs-server: internal/ai module"]
+  S -- "tool calls (typed, read-only)" --> T["Tool executor<br/>runs as the USER's session:<br/>tenant pool + RLS"]
+  T --> PG[("PostgreSQL:<br/>changes, incidents, services")]
+  T --> VM[("VictoriaMetrics")]
+  T --> VL[("VictoriaLogs<br/>(already masked)")]
+  S -- "redact again, cap size" --> B["Amazon Bedrock<br/>gpt-oss-120b<br/>(Roles Anywhere, SigV4)"]
+  B --> S
+  S --> R["Answer with cited evidence,<br/>marked 'AI inference'"]
+  subgraph Later["Level 2 (optional, opt-in per server)"]
+    S -. "named check request" .-> AG["Agent: allow-list compiled<br/>into the signed binary"]
+    AG -. "redacted output" .-> S
+  end
+```
+
+**Level 1, "Ask" (build first, lowest risk).**
+- **Data:** the model only sees data Argus already holds: metrics, masked logs, changes, inventory, incidents and peer differences. Nothing runs on customer servers.
+- **Tools:** about 8 typed functions such as `get_metrics(host, metric, range)`, `search_logs(host, terms, range, limit)`, `list_changes(host, range)`, `get_incident(id)`, `list_services(host)` and `compare_peers(host)`. Each has strict parameter validation and row/size limits.
+- **Critical:** tools run on the **tenant (RLS) pool with the requesting user's session**, so a prompt-injected model can't read another workspace even if it tries.
+- **Where it runs:** inside `obs-server` as a module, behind an interface (`OBS_AI_PROVIDER=bedrock`, `OBS_AI_MODEL=openai.gpt-oss-120b-1:0`, `OBS_AI_REGION`). No vector database, no agent framework, no new service.
+
+**Level 2, "Investigate" (only after Level 1 proves useful).** Read-only commands on the customer server.
+- **Named checks only:** a fixed list such as `disk_usage`, `top_processes`, `listening_sockets`, `service_status <unit>`, `recent_journal <unit> <minutes>` and `nginx_config_test`. The list lives **in the agent binary**, which is signed and released, so a compromised Argus server can't add commands. Never a shell, never free-form arguments.
+- **Parameter validation on the agent:** unit names checked against discovered services, minutes bounded.
+- **Opt-in:** off by default, enabled per server by an owner/admin with step-up, and visible in the UI and audit log.
+- **Output:** redacted **on the agent** before it leaves the host, and size-capped.
+- **Limits:** rate-limited per server.
+
+**Level 3, "Fix":** **not recommended** for now. It turns Argus into remote control of customer servers.
+
+### Risks and required controls
+| Risk | Control |
+|---|---|
+| **Prompt injection.** Logs contain attacker-written text, e.g. "ignore instructions and …" | Read-only tools only; tool results clearly delimited as data; tenant-scoped execution; the model can never trigger actions; Level 2 checks need a human click |
+| Cross-tenant leakage | Tools on the RLS pool with the user's session; no "admin" tool; tests that a tool call can't return another workspace's rows |
+| Secrets sent to a third party | Masking at ingest (now live) plus a second masking pass on everything put in the prompt; cap log lines per answer |
+| Customer consent / privacy | Workspace setting, **off by default** (ADR-0007); privacy policy update naming AWS Bedrock and the region; check AWS's Bedrock data-use terms before launch |
+| Wrong or confident answers | Every claim cites evidence IDs (change, log line, metric); UI marks "AI inference, not proof"; measure on the scenario suite (`implementation/scenarios/S1–S5`) with a pass gate like readiness gate E2 |
+| Cost runaway | Per-workspace daily token cap stored in PostgreSQL (reuse the `quota` pattern); `max_tokens` per answer; reasoning effort low; raise the AWS budget alarm from $2 to a deliberate figure; log tokens per request |
+| Model deprecation | Model ID in configuration; provider interface; keep the deterministic ranking as the primary answer |
+| Credentials | Reuse the existing **IAM Roles Anywhere** + SigV4 code (`server/internal/notify/aws.go`), with an IAM policy allowing only `bedrock:InvokeModel` on that model ARN in one region. No static keys |
+| Remote-command channel (Level 2) | Agent-side allow-list in the signed binary; per-server opt-in; audit; rate limit; no shell |
+
+### Effort estimate (engineering estimate)
+- **Level 1:** about 1–2 weeks (Bedrock client via existing SigV4, tool executor, UI panel, consent setting, caps, evaluation on the scenarios).
+- **Level 2:** about 2–3 more weeks, plus an agent release signed on the workstation.
+
+### Verdict
+Feasible within the current architecture and cost rules, with **no new infrastructure**: only per-token Bedrock usage.
+- **Build Level 1 first, behind a workspace opt-in.**
+- **Do not build Level 2 until** the shared-host risk (S3) is resolved. A remote-check channel on a host with a known compromise history multiplies the blast radius.
+- **Before writing code, run a one-day spike** to confirm tool calling on the chosen Bedrock endpoint and to measure latency and token use on three real incidents.
+
+---
+
 ## Database Architecture
 
 Three stores, chosen by workload (`decisions/ADR-0008-lean-storage-solo.md`):
@@ -579,10 +701,10 @@ Severity scale: Critical / High / Medium / Low. "Blocks launch" means it must be
 
 | # | Severity | Component | Problem | Impact | Recommended fix | Blocks launch |
 |---|---|---|---|---|---|---|
-| S1 | **Critical** | `server/internal/ui/admin.go` (member invite / account setup), `ui/auth.go`, `ui/device.go` | An authorization flaw in the member-invite and account-setup flow let one workspace gain control of accounts belonging to another. *(Details withheld from the public version.)* | Cross-workspace account takeover, reachable by anyone because sign-up is open | Fix the invite/setup authorization and add a regression test | **Yes** — **Fixed in code 2026-11-29 (0.62.0-dev); deploy pending** |
-| S2 | **Critical** (conditional) | `ui/platform.go:36-43` (used by `/platform/*`, quotas, integration requests) | Platform-operator rights depend on an email match without requiring a verified email | Under some conditions an outsider could gain cross-tenant operator powers | Require verified email **and** 2FA for operators; better, a DB flag/role instead of an email match | **Yes** — **Fixed in code 2026-11-29; deploy pending** |
+| S1 | **Critical** | `server/internal/ui/admin.go` (member invite / account setup), `ui/auth.go`, `ui/device.go` | An authorization flaw in the member-invite and account-setup flow let one workspace gain control of accounts belonging to another. *(Details withheld from the public version.)* | Cross-workspace account takeover, reachable by anyone because sign-up is open | Fix the invite/setup authorization and add a regression test | **Yes** — **Fixed and deployed 2026-11-29 (0.62.0-dev)** |
+| S2 | **Critical** (conditional) | `ui/platform.go:36-43` (used by `/platform/*`, quotas, integration requests) | Platform-operator rights depend on an email match without requiring a verified email | Under some conditions an outsider could gain cross-tenant operator powers | Require verified email **and** 2FA for operators; better, a DB flag/role instead of an email match | **Yes** — **Fixed and deployed 2026-11-29** |
 | S3 | **High** | Production host (`operations/incident-2026-10-14-github-worm.md`) | Argus runs on a host that had a remote-code beacon for 9 days, as a Docker-group user, beside public services, with no firewall. Owner items (revoke GitHub tokens, rotate secrets, rebuild decision) were open | Full compromise of Argus data, CA and customer agents' trust root if the host is still tainted | Rebuild on a dedicated fresh VPS from the S3 backups (rehearsed: 11 min); dedicated OS user; firewall allowing only 22 (key-only), 443, 17443; close the owner incident items | **Yes** |
-| S4 | **High** | `agent/internal/plan/plan.go:64-67, 205-210`; `collector/builder-config-*.yaml` | Default collection includes `/var/log/*.log`, syslog and the journal, with no redaction processor; customers can't remove defaults | Customer secrets and personal data (tokens in app logs, sudo commands, emails/IPs) stored in the SaaS; GDPR exposure | Add the OTel `redaction`/`transform` processor with default masks (bearer tokens, passwords, keys, emails); let customers exclude paths; document exactly what is collected | **Yes** — **Mitigated server-side 2026-11-29 (masking at ingest); agent-side processor still recommended** |
+| S4 | **High** | `agent/internal/plan/plan.go:64-67, 205-210`; `collector/builder-config-*.yaml` | Default collection includes `/var/log/*.log`, syslog and the journal, with no redaction processor; customers can't remove defaults | Customer secrets and personal data (tokens in app logs, sudo commands, emails/IPs) stored in the SaaS; GDPR exposure | Add the OTel `redaction`/`transform` processor with default masks (bearer tokens, passwords, keys, emails); let customers exclude paths; document exactly what is collected | **Yes** — **Mitigated server-side, deployed 2026-11-29 (masking at ingest); agent-side processor still recommended** |
 | S5 | **High** | Windows agent (`agent/packaging/windows/install.ps1:10`, `agent/internal/control/control.go:56-58`) | Windows agent runs as LocalSystem, and policy may add log paths anywhere under `C:\ProgramData\` (deny-list matches names only) | An Argus admin, or anyone controlling the server, can read sensitive ProgramData files as SYSTEM | Narrow allowed Windows roots to log folders; run as a virtual service account; resolve links before checks | Yes for Windows customers |
 | S6 | **High** | `deploy/obs-dev/publish-agent-release.sh:41` | The collector binary's hash is computed **on the remote host** and then signed on the workstation | A compromised host gets its own collector signed, defeating the signed-update design | Build and hash the collector on the signing machine (or in CI), never on the server | **Yes** (given S3) |
 | S7 | **High** | `cmd/obs-server/main.go:438-450` | RLS tenant pool is optional; without `OBS_APP_DATABASE_URL` the server only warns | A config slip silently disables database-level tenant isolation | Refuse to start without the tenant pool unless an explicit dev flag is set | Yes (cheap) |
@@ -754,9 +876,9 @@ All are within the existing stack. Only item 2 has a cost (a small VPS replacing
 
 | # | Status |
 |---|---|
-| 1 | **Done in code, tested; deploy pending owner approval** |
+| 1 | **Done and deployed (0.62.0-dev)** |
 | 2 | **Deferred by owner** (stays on the shared host for now) |
-| 3 | **Server-side masking done in code; deploy pending.** The agent-side processor and the customer-facing data list are still to do |
+| 3 | **Server-side masking deployed.** The agent-side processor and the customer-facing data list are still to do |
 | 4 | Open (needs the signing workstation) |
 | 5 | Open |
 | 6 | Open (the 0.62.0-dev deploy plan includes a DB backup first) |
