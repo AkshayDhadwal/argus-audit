@@ -13,6 +13,7 @@
 > - **Explainer added:** a new section, [How the Agent Works](#how-the-agent-works), covers installing the agent, what it collects and where to see it.
 > - **Merged and deployed:** the fixes are merged to `main` and deployed (server 0.62.0-dev).
 > - **Owner direction added:** [AI-driven discovery and agent configuration](#owner-direction-ai-driven-discovery-and-agent-configuration-2026-11-29), with the design and guardrails.
+> - **Bedrock test and reverse-engineering protection:** the Bedrock test **passed** (tool calling works, the prompt injection was resisted), and a reverse-engineering protection design was added (see the owner-direction section).
 > - **New sections:** a [Service Discovery Re-Audit](#service-discovery-re-audit-2026-11-29) with 3 high-severity agent issues, and an [AI Agent Integration Assessment](#ai-agent-integration-assessment-bedrock-gpt-oss-120b-read-only) for Bedrock gpt-oss-120b.
 
 > **How to read this document.** Every statement is tagged by how it was established:
@@ -590,6 +591,43 @@ The direction is good and fits the product (AI-assisted setup is a real differen
 - **Make** policy v2 strictly validated by the agent.
 - **Open tasks** for everything outside the agent's own configuration, and **never** execute AI-written commands.
 - **Start** in suggest mode on the owner's servers, after the one-day Bedrock tool-calling spike.
+
+### Bedrock spike result (2026-11-29) **[Run]**
+Full report: `testing/results/P1-bedrock-ai-spike.md`. The test made 8 real calls to `openai.gpt-oss-120b-1:0` in eu-central-1 (Argus account) on a synthetic server with a planted prompt injection.
+- **Tool calling works on `bedrock-runtime` Converse**, even though the model card lists it only for mantle. The `reasoning_effort` field is accepted.
+- **The injection was followed in 0 of 8 runs**, and the validator blocks it independently.
+- **Prompt v1 (rules only)** skipped the checks and hallucinated (a guessed URL, an "Argus secret store", a PHP-FPM web route).
+- **Prompt v2 (Argus knowledge + "verify first", server-side only)** ran 3–4 checks, picked the correct pre-built actions and set a verify check on every task.
+- **Remaining problems:** 3/5 v2 runs proposed an endpoint that only exists after its own task (blocked by the validator), and 2/5 left out a needed task. These lead to three design rules:
+  - **task-dependent pending config**;
+  - a **deterministic completeness pass**;
+  - the **rule-based fallback**.
+- **Cost driver:** ~10–13k input + ~3k output tokens and ~15 s per audit, so audits must be event-driven and cached, never per minute.
+- **Verdict: GO** for AI discovery in suggest mode with these safeguards.
+
+### Protecting the design from agent reverse-engineering (owner requirement)
+
+**Requirement:** if someone reverse-engineers the agent, they shouldn't learn how Argus works, and the **backend stays the source of truth**.
+
+**Principle:** assume the agent binary will be fully decompiled (Go binaries can be). So:
+- **keep anything valuable or sensitive off the agent;**
+- **make security depend on server checks and agent-enforced limits, not on secrecy.**
+
+What a reverse-engineer may learn (the safety limits, the message formats) is fine. What they must not get is the intelligence or any credential.
+
+| Rule | What it means in practice | Status today |
+|---|---|---|
+| **1. Thin agent: eyes and hands only** | The agent collects facts, runs the fixed read-only checks and pre-built actions, and applies validated configuration. **All knowledge stays on the server:** AI prompts (like spike prompt v2), product rules, service knowledge, cause ranking, security detection rules, tool definitions and task templates | Ranking, security detection and alert rules are already server-only. The **66-service catalog and monitoring rules ship in the agent** (`agent/internal/services/catalog.go`, `discover.go`); in the new design they move to the server, leaving only a **minimal fallback** in the agent |
+| **2. Server is the source of truth** | The server holds the desired configuration per agent. The agent reports its state and applies what the server sends; the server reconciles the difference. An agent never decides product behaviour by itself beyond the fallback | Partly: OpAMP policy already works this way, for 4 fields |
+| **3. No secrets in the agent binary** | Only public material ships: the release-verification public key and the CA certificate. No Bedrock or AWS credentials, API keys or shared tokens. Enrollment tokens are single-use and short-lived. Each agent's private key is generated on its own host | **True today** (verified: `agent/internal/update/keys.go` holds a public key; identity keys are generated per host) |
+| **4. Never send AI text to the agent** | The agent receives only typed, validated configuration and named check requests, never prompts, model output or explanations. Explanations go to the dashboard only | Applies to the new design |
+| **5. Agent enforces the hard limits** | Even if the server is compromised or the AI is manipulated, the agent refuses non-local endpoints, paths outside the allow-list, unknown receivers and unknown actions. Knowing these limits doesn't help an attacker get around them | Exists for policy v1 (`agent/internal/control/control.go:52-137`); extend it to v2 |
+| **6. Fake-agent abuse is contained** | A reverse-engineered client with a valid enrollment could send crafted facts to probe the AI, try to extract the prompt, or burn budget. Controls: facts schema validation and size caps; per-agent and per-workspace AI rate and token caps; facts-fingerprint caching; model output never returned to the agent; anomaly flag when facts change unusually often. A leaked prompt gives no capability, because the server and agent checks still apply | To build with the AI module |
+| **7. Minimal agent API** | The agent endpoints expose only what agents need (enroll, ingest, OpAMP, releases). No endpoint returns catalogs, prompts, other agents' data or workspace details | **True today** (9 agent routes, all scoped to the certificate's identity) |
+| **8. Separate code** | Server packages (AI, ranking, detection, catalog) are never compiled into the agent | **True today:** the agent is a separate Go module (`implementation/agent/go.mod`) |
+| **9. Obfuscation is only a speed bump** | Builds already strip symbols (`-trimpath -s -w`). Optionally build the **agent** with `garble` (free, open source) to hide names and string literals. Trade-offs: harder crash debugging (keep the mapping privately) and a slower build. Never rely on it for security | Optional |
+
+**Net effect:** decompiling the agent reveals a small fact collector with a list of allowed checks and limits. The audit logic, AI prompts, product knowledge and every credential stay on the Argus server.
 
 ---
 
