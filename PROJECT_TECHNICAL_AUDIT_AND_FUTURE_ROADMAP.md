@@ -12,6 +12,7 @@
 > - **Fixed in code:** the invite takeover (S1), the operator check (S2) and server-side masking of secrets in logs (S4), all with tests that pass. **Deployed** as 0.62.0-dev the same day, after a pre-deploy S3 backup.
 > - **Explainer added:** a new section, [How the Agent Works](#how-the-agent-works), covers installing the agent, what it collects and where to see it.
 > - **Merged and deployed:** the fixes are merged to `main` and deployed (server 0.62.0-dev).
+> - **Owner direction added:** [AI-driven discovery and agent configuration](#owner-direction-ai-driven-discovery-and-agent-configuration-2026-11-29), with the design and guardrails.
 > - **New sections:** a [Service Discovery Re-Audit](#service-discovery-re-audit-2026-11-29) with 3 high-severity agent issues, and an [AI Agent Integration Assessment](#ai-agent-integration-assessment-bedrock-gpt-oss-120b-read-only) for Bedrock gpt-oss-120b.
 
 > **How to read this document.** Every statement is tagged by how it was established:
@@ -447,6 +448,107 @@ An independent audit of `agent/internal/services`, `cmd/obs-agent/discovery.go`,
 **Delivery note:** H1–H3 and most M items are **agent-side**. They need an agent release signed with the release key, which lives on the owner's workstation. M5's server half can ship with the next server release.
 
 **Why this matters for the AI agent below:** any Level 2 "read-only check" that takes a service or unit name must validate it against discovery. Spoofable discovery (H2, L5) would then let a local user steer what the AI inspects, so fix H2 and L5 before Level 2.
+
+---
+
+## Owner Direction: AI-Driven Discovery and Agent Configuration (2026-11-29)
+
+**What the owner wants:** replace the rule-based service discovery with an AI that:
+1. **audits the server** using read-only checks;
+2. **updates the Argus agent's configuration** so the agent collects the right metrics and logs. This is the **only** change the AI may make;
+3. for anything that needs a change on the server, **opens a task on the dashboard** with full steps, which the user can follow, or approve so that Argus runs it.
+
+**Interpretation used here:** "approve so that Argus runs it" applies only to **pre-built, fixed actions** that ship in the signed agent, like today's helper action that creates a read-only DB monitoring user. The AI may *propose* such an action; it never writes commands that get executed.
+
+### Assessment: replace the decisions, keep the eyes
+
+Fully replacing discovery with an LLM is **not recommended**, for four reasons:
+- **Monitoring would stop whenever Bedrock is slow, down or out of budget.** Today a new server is monitored within a minute, with no external dependency.
+- **Server contents become instructions.** Process names, config files and log lines on a customer server are attacker-controllable. An LLM that reads them and then writes configuration can be steered: the same class of problem as finding H2, but harder to test.
+- **Cost and latency.** An LLM call every minute per server is unaffordable at fleet scale. Event-driven calls (install, change, daily review) are affordable.
+- **Repeatability.** The same server should give the same configuration. LLM output varies, so it must pass a deterministic validator anyway.
+
+**Recommended split:**
+
+| Layer | Today | New design |
+|---|---|---|
+| **Facts** ("eyes"): processes, ports with owning process, packages, systemd units, containers, config/log file lists | Collected by `agent/internal/services` | **Keep and harden.** It's cheap, offline and also feeds the AI's read-only checks. Fix H1, H2 and H3 here; they still matter |
+| **Decisions** ("brain"): which service this is, what to monitor, which receivers and endpoints, which log files, what setup is missing | Hard-coded catalog of 66 services + `monitoring()` rules | **AI proposes**, a validator checks, the agent applies. The current rules stay as the **fallback** when AI is off, unavailable or over budget |
+| **Setup gaps** (stub_status, DB monitor user, credentials, log permissions) | `needs_setup` text in the UI | **Dashboard tasks** with steps, a verification check, and optionally "let Argus do it" for pre-built actions |
+
+```mermaid
+flowchart TD
+  F["Agent: facts snapshot<br/>(processes, ports+owner, packages,<br/>units, containers, config/log files)"] -->|"mTLS, on change + daily"| S["obs-server: internal/ai"]
+  S -->|"read-only tools (tenant-scoped)"| D[("Argus data:<br/>facts, metrics, masked logs, changes")]
+  S -->|"named read-only checks<br/>(Level 2, opt-in)"| C["Agent: checks compiled into<br/>the signed binary"]
+  S -->|"prompt (redacted)"| B["Bedrock gpt-oss-120b"]
+  B -->|"proposal (JSON)"| V{"Validator<br/>(server and agent)"}
+  V -- "config change" --> P["Agent policy v2<br/>(receivers, endpoints, log paths)"]
+  V -- "needs a server change" --> T["Dashboard task:<br/>steps + verify check"]
+  T -- "user follows steps" --> R["AI re-checks, closes task"]
+  T -- "user approves a pre-built action" --> H["Helper runs the fixed action<br/>(e.g. create read-only DB user)"]
+  P --> A["Agent applies: collector validate<br/>then reload; rollback if unhealthy"]
+  V -- "rejected" --> L["Logged; fallback rules stay in effect"]
+```
+
+### What "the AI can only update agent configuration" needs
+
+**1. Agent policy v2.** Today's policy has **only four fields** (`log_paths`, `watch_files`, `metrics_interval`, `agent_version`, `agent/internal/control/control.go:43-49`). The agent chooses receivers itself. Policy v2 would add:
+- `services[]`: `{id, receiver, endpoint, credentials_ref, logs[], interval}`
+- `disabled[]`, so a service can be switched off
+
+**2. Hard limits enforced by the agent, not only the server.** That way a compromised server or a manipulated AI can't exceed them:
+- **Receivers:** only from those compiled into `obs-collector`.
+- **Endpoints:** loopback or unix sockets only, and only ports whose listener is owned by the matched service's process. That closes H2.
+- **Log paths:** under the existing allow-list roots and deny-list (`control.go:52-59`), with no symlinks leaving the directory.
+- **Credentials:** never in the policy. Only a reference to `/etc/obs-agent/credentials/<name>.yaml` on the host.
+- **Size limits:** per-policy caps on services, log paths and the shortest interval.
+
+**3. Safe apply.**
+- The agent renders the collector config and runs `obs-collector validate`. It applies only if valid.
+- If the collector is unhealthy after applying, it rolls back to the last good policy. The supervisor's quarantine already provides the base for this.
+- Debounce: apply at most one AI change per server per N minutes. That closes M1.
+
+**4. Visibility.** Every AI change appears on the server page as a diff ("+ redis receiver on 127.0.0.1:6379, + /var/log/redis/redis-server.log"). It has a "why" citing the facts used, a one-click revert, and an audit log entry.
+
+**5. Approval modes per workspace:**
+- **Suggest:** the user approves each config change.
+- **Auto-apply config:** the default once trusted.
+- **Off:** rules only.
+
+### Dashboard tasks
+- **New table** `setup_task`: workspace, host, service, title, steps (markdown, rendered escaped), verify check, status, optional `action_id`.
+- **Created when** the AI finds something only a human can do: add `stub_status`, set `pm.status_path`, create a monitoring user when the admin login needs a password, grant log-read permission, open a port to localhost.
+- **Steps** are exact commands for that server's OS and version, generated from facts, plus a **"Check again"** button. The AI re-runs the read-only check and closes the task when it passes.
+- **"Let Argus do it"** appears only when `action_id` is one of the pre-built helper actions shipped in the signed agent. Today's candidates: create the read-only PostgreSQL/MySQL monitor user, and add the localhost nginx status page. It requires an owner or admin with step-up, and it's audited. **AI-written commands are never executed.**
+
+### Read-only checks the AI may request (Level 2, compiled into the agent)
+`list_listeners` (port → process), `service_status <unit>`, `read_config <discovered config path>` (masked, size-capped), `test_endpoint <loopback url>`, `log_tail <discovered log> <n>` (masked), `package_info <name>`, `disk_usage`, `top_processes`. Arguments must refer to things already in the facts snapshot; anything else is refused by the agent.
+
+### Cost and reliability controls
+- **When the AI runs:** at install, when facts change (debounced), once a day per server, and on demand from the UI. **Never per minute.**
+- **Caching:** a facts fingerprint maps to the last accepted proposal, so unchanged servers cost nothing.
+- **Fallback:** without a valid AI answer, the current rule-based plan applies, so monitoring never depends on Bedrock.
+- **Evaluation:** a fixture suite of real fact snapshots (nginx + PHP-FPM, two PostgreSQL clusters, Redis with a password, Node app in `/opt`, containers) with expected configurations. Gate each prompt or model change on it, like readiness gate E2.
+
+### Delivery and effort (engineering estimates)
+| Step | Where | Effort |
+|---|---|---|
+| 1. Harden facts collection (H1, H2 port-owner attribution, H3, M5) | Agent release | 3–5 days |
+| 2. Policy v2 + agent-side validator + validate/rollback apply | Agent release + server | 1–1.5 weeks |
+| 3. `internal/ai`: Bedrock client (Roles Anywhere), facts → proposal, validator, suggest/auto modes, diff UI | Server | 1.5–2 weeks |
+| 4. Dashboard tasks + "Check again" + pre-built actions | Server + agent (actions) | 1 week |
+| 5. Level 2 named read-only checks | Agent release + server | 1–2 weeks |
+| 6. Evaluation suite and rollout (suggest mode first on the owner's servers) | Both | ongoing |
+
+Agent steps need releases signed with the key on the owner's workstation. **Prerequisite:** resolve the shared-host risk (S3) before enabling step 5 or auto-apply for customers.
+
+### Verdict
+The direction is good and fits the product (AI-assisted setup is a real differentiator), **as long as the AI is the decision-maker over validated configuration, not the only way monitoring works**:
+- **Keep** the facts layer and the current rules as a fallback.
+- **Make** policy v2 strictly validated by the agent.
+- **Open tasks** for everything outside the agent's own configuration, and **never** execute AI-written commands.
+- **Start** in suggest mode on the owner's servers, after the one-day Bedrock tool-calling spike.
 
 ---
 
