@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Argus Technical Audit</title>
+<meta name="description" content="Technical audit, production-readiness decision and roadmap for the Argus observability platform.">
+<style>
+:root{
+  --bg:#f7f7f5;--panel:#ffffff;--text:#1d1f23;--muted:#5d6370;--line:#e2e3e0;
+  --accent:#2457c5;--code:#f0f1ee;
+  --ready:#1f7a3f;--improve:#9a6200;--notready:#b42318;--unverified:#5d6370;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#121417;--panel:#1a1d21;--text:#e6e7e9;--muted:#9aa1ad;--line:#2b2f35;
+    --accent:#7aa2ff;--code:#22262b;
+    --ready:#5cc285;--improve:#e0a740;--notready:#ff7a6e;--unverified:#9aa1ad;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#121417;--panel:#1a1d21;--text:#e6e7e9;--muted:#9aa1ad;--line:#2b2f35;
+  --accent:#7aa2ff;--code:#22262b;
+  --ready:#5cc285;--improve:#e0a740;--notready:#ff7a6e;--unverified:#9aa1ad;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);
+  font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;
+  padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+header h1{font-size:15px;margin:0;font-weight:600;flex:1}
+header button,header a{font:inherit;font-size:13px;color:var(--text);background:none;
+  border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer;text-decoration:none}
+.wrap{display:grid;grid-template-columns:270px minmax(0,1fr);max-width:1280px;margin:0 auto}
+nav{position:sticky;top:49px;height:calc(100vh - 49px);overflow:auto;padding:20px 12px 40px 16px;
+  border-right:1px solid var(--line);font-size:13.5px}
+nav a{display:block;color:var(--muted);text-decoration:none;padding:3px 6px;border-radius:4px}
+nav a.h3{padding-left:18px;font-size:12.5px}
+nav a:hover,nav a.active{color:var(--text);background:var(--code)}
+main{padding:24px 40px 80px;min-width:0}
+main h1{font-size:30px;line-height:1.2}
+main h2{margin-top:2.4em;padding-top:.6em;border-top:1px solid var(--line);font-size:23px}
+main h3{margin-top:1.8em;font-size:18px}
+main a{color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}
+th{background:var(--code)}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:.88em;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+pre{background:var(--code);padding:12px;border-radius:6px;overflow:auto}
+pre code{padding:0;background:none}
+blockquote{margin:1em 0;padding:8px 16px;border-left:4px solid var(--accent);background:var(--panel)}
+.mermaid{background:#fff;border:1px solid var(--line);border-radius:8px;padding:12px;margin:1em 0;overflow-x:auto;text-align:center}
+.b-ready{color:var(--ready);font-weight:600}.b-improve{color:var(--improve);font-weight:600}
+.b-notready{color:var(--notready);font-weight:600}.b-unverified{color:var(--unverified);font-weight:600}
+#menu{display:none}
+@media (max-width:900px){
+  .wrap{grid-template-columns:1fr}
+  nav{display:none;position:fixed;top:49px;left:0;right:0;bottom:0;height:auto;background:var(--panel);z-index:4;border:0}
+  nav.open{display:block}
+  #menu{display:inline-block}
+  main{padding:16px 16px 60px}
+  main h1{font-size:24px}
+}
+</style>
+</head>
+<body>
+<header>
+  <button id="menu" aria-label="Contents">☰</button>
+  <h1>Argus — Technical Audit &amp; Roadmap</h1>
+  <a href="PROJECT_TECHNICAL_AUDIT_AND_FUTURE_ROADMAP.md">Raw .md</a>
+  <button id="theme" aria-label="Toggle theme">◐</button>
+</header>
+<div class="wrap">
+  <nav id="toc"></nav>
+  <main id="doc">Loading…</main>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+<script>
+(function(){
+  var root=document.documentElement;
+  try{var t=localStorage.getItem('theme');if(t)root.dataset.theme=t;}catch(e){}
+  document.getElementById('theme').onclick=function(){
+    var dark=root.dataset.theme?root.dataset.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches;
+    root.dataset.theme=dark?'light':'dark';
+    try{localStorage.setItem('theme',root.dataset.theme);}catch(e){}
+  };
+  var nav=document.getElementById('toc');
+  document.getElementById('menu').onclick=function(){nav.classList.toggle('open');};
+  nav.onclick=function(e){if(e.target.tagName==='A')nav.classList.remove('open');};
+
+  function slug(s){return s.toLowerCase().replace(/<[^>]+>/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');}
+  var badges={'READY':'b-ready','NEEDS IMPROVEMENT':'b-improve','NOT READY':'b-notready','NOT VERIFIED':'b-unverified',
+    'GO WITH CONDITIONS':'b-improve','NO-GO':'b-notready'};
+
+  fetch('PROJECT_TECHNICAL_AUDIT_AND_FUTURE_ROADMAP.md').then(function(r){return r.text();}).then(function(md){
+    var doc=document.getElementById('doc');
+    doc.innerHTML=marked.parse(md);
+    doc.querySelectorAll('pre code.language-mermaid').forEach(function(c){
+      var d=document.createElement('div');d.className='mermaid';d.textContent=c.textContent;
+      c.parentNode.replaceWith(d);
+    });
+    doc.querySelectorAll('td strong, p strong').forEach(function(s){
+      var k=s.textContent.trim();if(badges[k])s.className=badges[k];
+    });
+    var links=[];
+    doc.querySelectorAll('h2,h3').forEach(function(h){
+      if(!h.id)h.id=slug(h.textContent);
+      var a=document.createElement('a');a.href='#'+h.id;a.textContent=h.textContent;
+      a.className=h.tagName.toLowerCase();nav.appendChild(a);links.push([h,a]);
+    });
+    if(location.hash){var el=document.getElementById(location.hash.slice(1));if(el)el.scrollIntoView();}
+    mermaid.initialize({startOnLoad:false,theme:'default',securityLevel:'strict'});
+    mermaid.run({querySelector:'.mermaid'});
+    addEventListener('scroll',function(){
+      var cur=null;links.forEach(function(p){if(p[0].getBoundingClientRect().top<90)cur=p[1];});
+      links.forEach(function(p){p[1].classList.toggle('active',p[1]===cur);});
+    },{passive:true});
+  }).catch(function(){document.getElementById('doc').textContent='Could not load the audit document.';});
+})();
+</script>
+</body>
+</html>
