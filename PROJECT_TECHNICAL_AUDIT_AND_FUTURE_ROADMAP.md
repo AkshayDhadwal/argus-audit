@@ -16,7 +16,7 @@
 > - **Bedrock test and reverse-engineering protection:** the Bedrock test **passed** (tool calling works, the prompt injection was resisted), and a reverse-engineering protection design was added (see the owner-direction section).
 > - **New sections:** a [Service Discovery Re-Audit](#service-discovery-re-audit-2026-11-29) with 3 high-severity agent issues, and an [AI Agent Integration Assessment](#ai-agent-integration-assessment-bedrock-gpt-oss-120b-read-only) for Bedrock gpt-oss-120b.
 > - **Later the same day:** see [Platform, Product and Operations Update](#platform-product-and-operations-update-2026-11-29-later). In short:
->   - Server 0.69.0-dev and agent 0.9.0 (Linux x86_64/arm64, Windows) are live.
+>   - Server 0.70.0-dev and agent 0.9.0 (Linux x86_64/arm64, Windows) are live.
 >   - AI-driven discovery shipped end to end, and H1–H3 and S6 are fixed.
 >   - Lost signing keys were replaced with new CAs and a new release key.
 >   - New: a platform console on its own hostname, a workspace-only Admin page, Google sign-in (pending the owner's OAuth client), emailed invites, a workspace switcher, a public status page and a documentation site with videos.
@@ -88,7 +88,7 @@ Everything below was built, tested and **deployed** on the same day, each step a
 
 | Component | Version | Notes |
 |---|---|---|
-| Server | **0.69.0-dev** (from 0.62.0-dev) | Migrations 0026–0030 applied |
+| Server | **0.70.0-dev** (from 0.62.0-dev) | Migrations 0026–0031 applied |
 | Agent | **0.9.0** for Linux x86_64, Linux arm64 and Windows x86_64 | Signed releases for self-update; install bundles on "Add a server" refreshed |
 | Status page | **status.onebyphantom.com** | Off the Argus host (S3 + CloudFront) |
 | Documentation | **docs.onebyphantom.com** | Public repo, deployed by CI |
@@ -100,7 +100,7 @@ The [owner direction](#owner-direction-ai-driven-discovery-and-agent-configurati
 | Step | Status |
 |---|---|
 | Policy v2 (per-agent service configuration, validated on the server **and** again on the agent, delivered only to agents that report schema 2) | **Deployed** (server and agent 0.9.0); the dogfood agent reports schema 2 and applies its configuration |
-| AI server audit (Bedrock gpt-oss-120b, read-only lookups, server-side validation loop, vetted task templates, risky-step flag, per-workspace opt-in, daily token cap) | **Deployed**; enabled on the server, **off for every workspace until an owner turns it on** |
+| AI server audit (Bedrock gpt-oss-120b, read-only lookups, server-side validation loop, vetted task templates, risky-step flag, per-workspace opt-in, daily token cap) | **Deployed**; **on by default in every workspace** (owner decision; migration 0031), an owner can turn it off; runs only when an owner or admin starts it, within the daily token cap |
 | Dashboard: "Monitoring setup" panel on each server (current configuration, proposals to approve or reject, setup tasks with steps or a pre-built action) and a live timeline of every lookup and check the AI made | **Deployed** |
 | Discovery re-audit fixes **H1** (connection leak), **H2** (credentialed probes only to trusted, local listeners) and **H3** (crashed services stay visible as stopped) | **Fixed in agent 0.9.0** |
 | **S6** (release hashes computed on the host) | **Fixed**: collectors are built and hashed on the workstation and only those are signed |
@@ -125,7 +125,7 @@ The certificate authority behind the backup, email and AI credentials, and the a
 | **Workspace switcher**; sign-in lands in the last workspace used | People in several workspaces always landed in the first one |
 | **Revoke phones from Admin** | A lost phone could only be revoked through the API |
 | The operator-only "Backup failed or stale" rule is no longer created in customer workspaces (removed where untouched) | It could never fire for customers and confused them |
-| Privacy Policy names the AI provider (only if a workspace turns the audit on; packages, services, units and ports, never logs or metrics) and Google sign-in | Disclosure was missing |
+| Privacy Policy names the AI provider (the audit is on by default and an owner can turn it off; packages, services, units and ports, never logs or metrics) and Google sign-in | Disclosure was missing |
 
 ### Email
 
@@ -168,6 +168,14 @@ The full server suite passes on PostgreSQL 17 after every change, and the agent 
 - the workspace switcher, including refusal for non-members.
 
 One pre-existing order dependence between two alerting tests surfaced; it doesn't affect normal runs.
+
+### Production reset for MVP testing
+
+- **When and why:** at the owner's request, after 0.70.0-dev was deployed, production was **wiped to start from zero** before testing on the owner's own servers. That covered every workspace, account, agent, incident, change, audit entry, metric and log line.
+- **Backups first:** before the wipe, an encrypted off-site backup and a local full database dump were taken.
+- **What was kept:** the database schema, the server's own signing secret, job health, the agent certificate authority and all secrets, so install commands keep working.
+- **What exists now:** one operator workspace, with the owner's account (email confirmed, AI audit on, default alert rules).
+- **Dogfood agent:** it was removed (from Compose too), so only the owner's servers will appear.
 
 ### Still open after this update
 
@@ -684,7 +692,7 @@ Anything not in this catalog stays a manual task with steps. The catalog only gr
 |---|---|---|
 | 1. Harden facts collection (H1, H2 port-owner attribution, H3, M5) | Agent release | 3–5 days. **H1–H3 done (agent 0.9.0)** |
 | 2. Policy v2 + agent-side validator + validate/rollback apply | Agent release + server | 1–1.5 weeks. **Done and deployed 2026-11-29** (server, and agent 0.9.0) |
-| 3. `internal/ai`: Bedrock client (Roles Anywhere), facts → proposal, validator, suggest/auto modes, diff UI | Server | 1.5–2 weeks. **Done and deployed 2026-11-29**; opt-in per workspace |
+| 3. `internal/ai`: Bedrock client (Roles Anywhere), facts → proposal, validator, suggest/auto modes, diff UI | Server | 1.5–2 weeks. **Done and deployed 2026-11-29**; on by default per workspace (owners can turn it off) |
 | 4. Dashboard tasks + "Check again" + pre-built actions | Server + agent (actions) | 1 week. **Done and deployed 2026-11-29** (Monitoring setup panel, AI run timeline) |
 | 5. Level 2 named read-only checks | Agent release + server | 1–2 weeks |
 | 6. Evaluation suite and rollout (suggest mode first on the owner's servers) | Both | ongoing |
@@ -1176,7 +1184,7 @@ All are within the existing stack. Only item 2 has a cost (a small VPS replacing
 | 3 | **Server-side masking deployed.** The agent-side processor and the customer-facing data list are still to do |
 | 4 | **Done 2026-11-29**: releases sign only collectors built and hashed on the workstation (agent 0.9.0) |
 | 5 | Open |
-| 6 | **Done by procedure**: an encrypted DB backup ran before every deploy (0.62 → 0.69); not yet automated inside `push-server.sh` |
+| 6 | **Done by procedure**: an encrypted DB backup ran before every deploy (0.62 → 0.70); not yet automated inside `push-server.sh` |
 | 7 | Open |
 | 8 | **Done 2026-11-29**: domain moved, TLS verified, uptime check redeployed with content matching |
 
